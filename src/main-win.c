@@ -116,6 +116,7 @@ static void on_about(GtkAction* act, FmMainWin* win);
 static void on_key_nav_list(GtkAction* act, FmMainWin* win);
 static void on_open_in_terminal(GtkAction* act, FmMainWin* win);
 /*static void on_open_as_root(GtkAction* act, FmMainWin* win);*/
+static void on_catfish_search(GtkAction* act, FmMainWin* win);
 #if FM_CHECK_VERSION(1, 0, 2)
 static void on_search(GtkAction* act, FmMainWin* win);
 #endif
@@ -1208,14 +1209,387 @@ static void on_open_in_terminal(GtkAction* act, FmMainWin* win)
         pcmanfm_open_folder_in_terminal(GTK_WINDOW(win), path);
 }
 
+/* Ctrl+F: hand the current folder over to Catfish */
+static void on_catfish_search(GtkAction* act, FmMainWin* win)
+{
+    FmPath* cwd = fm_tab_page_get_cwd(win->current_page);
+    char* argv[] = { "catfish", NULL, NULL };
+    char* dir = NULL;
+    char* path_arg = NULL;
+    GError* err = NULL;
+
+    /* Catfish can only search local folders; otherwise let it use its default */
+    if (cwd && fm_path_is_native(cwd))
+    {
+        dir = fm_path_to_str(cwd);
+        path_arg = g_strdup_printf("--path=%s", dir);
+        argv[1] = path_arg;
+    }
+
+    if (!g_spawn_async(dir, argv, NULL, G_SPAWN_SEARCH_PATH,
+                       NULL, NULL, NULL, &err))
+    {
+        fm_show_error(GTK_WINDOW(win), _("Cannot start Catfish"), err->message);
+        g_error_free(err);
+    }
+    g_free(path_arg);
+    g_free(dir);
+}
+
+/* ---- Trash: go through GIO (same as `gio trash`) instead of libfm's job ---- */
+
+static void pcmanfm_trash_files(GtkWindow* parent, FmPathList* files)
+{
+    FmPathList* unsupported;
+    GList* l;
+    char* first_error = NULL;
+
+    if (fm_path_list_is_empty(files))
+        return;
+
+#if FM_CHECK_VERSION(1, 2, 0)
+    if (fm_config->confirm_trash &&
+        !fm_yes_no(parent, NULL,
+                   _("Do you want to move the selected files to trash can?"), TRUE))
+        return;
+#endif
+
+    unsupported = fm_path_list_new();
+    for (l = fm_path_list_peek_head_link(files); l; l = l->next)
+    {
+        FmPath* path = FM_PATH(l->data);
+        GFile* gf = fm_path_to_gfile(path);
+        GError* err = NULL;
+
+        if (!g_file_trash(gf, NULL, &err))
+        {
+            if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))
+                fm_path_list_push_tail(unsupported, path);
+            else if (first_error == NULL)
+            {
+                char* name = fm_path_display_basename(path);
+                first_error = g_strdup_printf("%s: %s", name, err->message);
+                g_free(name);
+            }
+            g_error_free(err);
+        }
+        g_object_unref(gf);
+    }
+
+    if (first_error)
+    {
+        fm_show_error(parent, _("Cannot move to trash can"), first_error);
+        g_free(first_error);
+    }
+    if (!fm_path_list_is_empty(unsupported) &&
+        fm_yes_no(parent, _("Cannot move to trash can"),
+                  _("Some files cannot be moved to the trash can.\n"
+                    "Do you want to delete them permanently instead?"), FALSE))
+        fm_delete_files(parent, unsupported);
+    fm_path_list_unref(unsupported);
+}
+
 #if FM_CHECK_VERSION(1, 0, 2)
+/* ---- Find Files (Ctrl+J) ----
+ *
+ * Builds a native libfm search:// path, so the results open in an ordinary
+ * folder view (selection, copy/cut/paste, thumbnails, trash, ... all work).
+ *
+ * A name matches when it contains ALL whitespace-separated words, in any
+ * order, ignoring case. "cat dog" becomes the regular expression
+ *     (?i)^(?=.*cat)(?=.*dog)
+ * where every (?=...) lookahead is checked independently from the start of
+ * the name, so "hamsterthisdogthatcat.txt" matches "cat dog hamster".
+ *
+ * URI layout (as used by libfm's own search dialog):
+ *     search://<dir>/?recursive=0|1&show_hidden=1&name_regex=<regex>
+ * "name_regex" carries the regular expression itself, not a 0/1 flag.
+ */
+/* Makes @word match literally in a regex without using backslashes where
+ * possible: every ASCII punctuation character becomes a one-character class,
+ * so "***" -> "[*][*][*]". Letters, digits and non-ASCII text stay as they are. */
+static char* regex_literal(const char* word)
+{
+    GString* out = g_string_new(NULL);
+    const char* p;
+
+    for (p = word; *p; p = g_utf8_next_char(p))
+    {
+        gunichar c = g_utf8_get_char(p);
+
+        if (c >= 128 || g_ascii_isalnum((gchar)c))
+            g_string_append_unichar(out, c);
+        else if (c == '^' || c == '\\')
+            g_string_append_printf(out, "[\\%c]", (char)c);
+        else
+            g_string_append_printf(out, "[%c]", (char)c);
+    }
+    return g_string_free(out, FALSE);
+}
+
+static FmPath* build_search_path(FmPath* dir, const char* query, gboolean recursive)
+{
+    GString* regex = g_string_new("(?i)^");
+    char** words = g_strsplit_set(query, " \t\r\n", -1);
+    char *dir_str, *esc_dir, *esc_regex, *uri;
+    FmPath* result = NULL;
+    int i, n_words = 0;
+
+    for (i = 0; words[i]; i++)
+    {
+        char* esc;
+
+        if (words[i][0] == '\0') /* consecutive separators */
+            continue;
+        esc = regex_literal(words[i]);
+        g_string_append_printf(regex, "(?=.*%s)", esc);
+        g_free(esc);
+        n_words++;
+    }
+    g_strfreev(words);
+
+    if (n_words > 0)
+    {
+        dir_str = fm_path_to_str(dir);
+        /* ',' separates several paths in search:// so it must be escaped */
+        esc_dir = g_uri_escape_string(dir_str, "/", FALSE);
+        esc_regex = g_uri_escape_string(regex->str, NULL, FALSE);
+        /* hidden files and folders are always searched too */
+        uri = g_strdup_printf("search://%s%s?recursive=%d&show_hidden=1&name_regex=%s",
+                              esc_dir,
+                              g_str_has_suffix(esc_dir, "/") ? "" : "/",
+                              recursive ? 1 : 0, esc_regex);
+        g_debug("search URI: %s", uri);
+        result = fm_path_new_for_uri(uri);
+        g_free(uri);
+        g_free(esc_regex);
+        g_free(esc_dir);
+        g_free(dir_str);
+    }
+    g_string_free(regex, TRUE);
+    return result;
+}
+
+/* "cat  dog" -> "S: cat, dog" */
+static char* format_search_tab_title(const char* query)
+{
+    char** words = g_strsplit_set(query, " \t\r\n", -1);
+    GString* title = g_string_new("S: ");
+    gboolean first = TRUE;
+    int i;
+
+    for (i = 0; words[i]; i++)
+    {
+        if (words[i][0] == '\0')
+            continue;
+        if (!first)
+            g_string_append(title, ", ");
+        g_string_append(title, words[i]);
+        first = FALSE;
+    }
+    g_strfreev(words);
+    return g_string_free(title, FALSE);
+}
+
+/* returns FALSE if cancelled or nothing was entered */
+static gboolean ask_search_options(FmMainWin* win, char** query, gboolean* recursive)
+{
+    GtkWidget *dialog, *vbox, *label, *entry, *sub_check;
+    gboolean ok = FALSE;
+
+    dialog = gtk_dialog_new_with_buttons(_("Find Files"), GTK_WINDOW(win),
+                                         GTK_DIALOG_DESTROY_WITH_PARENT,
+                                         GTK_STOCK_CANCEL, GTK_RESPONSE_CANCEL,
+                                         GTK_STOCK_OK, GTK_RESPONSE_OK, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
+
+#if GTK_CHECK_VERSION(3, 0, 0)
+    vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+#else
+    vbox = gtk_vbox_new(FALSE, 6);
+#endif
+    gtk_container_set_border_width(GTK_CONTAINER(vbox), 10);
+    gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dialog))),
+                       vbox, TRUE, TRUE, 0);
+
+    label = gtk_label_new(_("Words to look for in file names (all must match, any order):"));
+#if GTK_CHECK_VERSION(3, 0, 0)
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+#else
+    gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
+#endif
+    gtk_box_pack_start(GTK_BOX(vbox), label, FALSE, FALSE, 0);
+
+    entry = gtk_entry_new();
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    gtk_box_pack_start(GTK_BOX(vbox), entry, FALSE, FALSE, 0);
+
+    sub_check = gtk_check_button_new_with_label(_("search in subfolders"));
+    gtk_box_pack_start(GTK_BOX(vbox), sub_check, FALSE, FALSE, 0);
+
+    gtk_widget_show_all(dialog);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK)
+    {
+        const char* text = gtk_entry_get_text(GTK_ENTRY(entry));
+        char* stripped = g_strstrip(g_strdup(text));
+
+        if (stripped[0])
+        {
+            *query = stripped;
+            *recursive = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(sub_check));
+            ok = TRUE;
+        }
+        else
+            g_free(stripped);
+    }
+    gtk_widget_destroy(dialog);
+    return ok;
+}
+
+#if FM_CHECK_VERSION(1, 2, 0)
+/* width of the Name column in search results, in percent of the view width */
+#define SEARCH_NAME_WIDTH_PERCENT 40
+
+/* Once all results are in, widen the path ("dirname") column so that even the
+ * longest path is shown in full. A fixed-width column would just cut long
+ * paths off; with the wider column the view scrolls sideways instead. */
+static void on_search_page_loaded(FmTabPage* page, gpointer user_data)
+{
+    FmFolderView* fv = page->folder_view;
+    GtkTreeModel* model = GTK_TREE_MODEL(fm_folder_view_get_model(fv));
+    FmFolderModelCol dir_col = fm_folder_model_get_col_by_name("dirname");
+    FmFolderModelCol name_col = fm_folder_model_get_col_by_name("name");
+    GtkTreeIter it;
+    PangoLayout* layout;
+    GSList *cols, *l, *new_list = NULL;
+    FmFolderViewColumnInfo* infos;
+    GtkAllocation alloc;
+    GtkWidget* child;
+    int max_w = 0, name_w, name_idx = -1;
+    guint n, i;
+
+    /* only once per search */
+    g_signal_handlers_disconnect_by_func(page, on_search_page_loaded, user_data);
+
+    if (!model || !gtk_tree_model_get_iter_first(model, &it))
+        return;
+
+    layout = gtk_widget_create_pango_layout(GTK_WIDGET(fv), NULL);
+    do
+    {
+        FmFileInfo* fi = NULL;
+        FmPath* parent;
+
+        gtk_tree_model_get(model, &it, FM_FOLDER_MODEL_COL_INFO, &fi, -1);
+        parent = fi ? fm_path_get_parent(fm_file_info_get_path(fi)) : NULL;
+        if (parent)
+        {
+            char* dir = fm_path_display_name(parent, TRUE);
+            int w = 0;
+
+            if (!g_str_has_prefix(dir, "search:"))
+            {
+                pango_layout_set_text(layout, dir, -1);
+                pango_layout_get_pixel_size(layout, &w, NULL);
+                if (w > max_w)
+                    max_w = w;
+            }
+            g_free(dir);
+        }
+    }
+    while (gtk_tree_model_iter_next(model, &it));
+    g_object_unref(layout);
+
+    if (max_w > 0)
+    {
+        max_w += 40; /* cell padding, column spacing, sort arrow */
+        if (max_w < 150)
+            max_w = 150;
+        if (max_w > 4000)
+            max_w = 4000;
+    }
+
+    /* Name column: a fixed share of the current view width */
+    gtk_widget_get_allocation(GTK_WIDGET(fv), &alloc);
+    name_w = (alloc.width > 1 ? alloc.width : 1100) * SEARCH_NAME_WIDTH_PERCENT / 100;
+    if (name_w < 150)
+        name_w = 150;
+
+    cols = fm_folder_view_get_columns(fv);
+    n = g_slist_length(cols);
+    infos = g_new(FmFolderViewColumnInfo, n);
+    for (i = 0, l = cols; l; i++, l = l->next)
+    {
+        infos[i] = *(FmFolderViewColumnInfo*)l->data;
+        if (infos[i].col_id == dir_col && max_w > 0)
+            infos[i].width = max_w;
+        else if (infos[i].col_id == name_col)
+        {
+            infos[i].width = name_w;
+            name_idx = i;
+        }
+        new_list = g_slist_append(new_list, &infos[i]);
+    }
+    fm_folder_view_set_columns(fv, new_list);
+    g_slist_free(new_list);
+    g_slist_free(cols);
+    g_free(infos);
+
+    /* make sure the list view really uses it (columns are in the same order) */
+    child = GTK_IS_BIN(fv) ? gtk_bin_get_child(GTK_BIN(fv)) : NULL;
+    if (name_idx >= 0 && child && GTK_IS_TREE_VIEW(child))
+    {
+        GtkTreeViewColumn* col = gtk_tree_view_get_column(GTK_TREE_VIEW(child), name_idx);
+
+        if (col)
+            gtk_tree_view_column_set_fixed_width(col, name_w);
+    }
+}
+#endif
+
 static void on_search(GtkAction* act, FmMainWin* win)
 {
-    FmTabPage* page = win->current_page;
-    FmPath* cwd = fm_tab_page_get_cwd(page);
-    GList* l = g_list_append(NULL, cwd);
-    fm_launch_search_simple(GTK_WINDOW(win), NULL, l, pcmanfm_open_folder, NULL);
-    g_list_free(l);
+    FmPath* cwd;
+    FmPath* search;
+    char* query = NULL;
+    char* title;
+    gboolean recursive;
+    gint idx;
+
+    if (!win->current_page)
+        return;
+    cwd = fm_tab_page_get_cwd(win->current_page);
+    if (!cwd || !fm_path_is_native(cwd))
+    {
+        fm_show_error(GTK_WINDOW(win), _("Cannot search here"),
+                      _("Searching is only possible in local folders."));
+        return;
+    }
+    if (!ask_search_options(win, &query, &recursive))
+        return;
+
+    search = build_search_path(cwd, query, recursive);
+    title = format_search_tab_title(query);
+    g_free(query);
+    if (search)
+    {
+        idx = fm_main_win_add_tab(win, search);
+        if (idx >= 0)
+        {
+            FmTabPage* page = FM_TAB_PAGE(gtk_notebook_get_nth_page(win->notebook, idx));
+            fm_tab_label_set_text(page->tab_label, title);
+#if FM_CHECK_VERSION(1, 2, 0)
+            g_signal_connect(page, "loaded", G_CALLBACK(on_search_page_loaded), NULL);
+#endif
+            /* wide columns (path) should scroll sideways, not get squeezed */
+            if (GTK_IS_SCROLLED_WINDOW(page->folder_view))
+                gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(page->folder_view),
+                                               GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+            gtk_notebook_set_current_page(win->notebook, idx);
+        }
+        fm_path_unref(search);
+    }
+    g_free(title);
 }
 #endif
 
@@ -1790,7 +2164,7 @@ static void on_trash(GtkAction* act, FmMainWin* win)
     FmPathList* files = fm_folder_view_dup_selected_file_paths(win->folder_view);
     if(files)
     {
-        fm_trash_files(GTK_WINDOW(win), files);
+        pcmanfm_trash_files(GTK_WINDOW(win), files);
         fm_path_list_unref(files);
     }
 }
@@ -2462,6 +2836,27 @@ static gboolean on_key_press_event(GtkWidget* w, GdkEventKey* evt)
 {
     FmMainWin* win = FM_MAIN_WIN(w);
     int modifier = evt->state & gtk_accelerator_get_default_mod_mask();
+
+    /* Delete = move to trash via GIO, Shift+Delete = delete permanently.
+       Handled here (before the view sees the key) so libfm's own trash
+       code is bypassed. Not when typing in an entry (location bar, rename). */
+    if ((evt->keyval == GDK_KEY_Delete || evt->keyval == GDK_KEY_KP_Delete)
+        && (modifier == 0 || modifier == GDK_SHIFT_MASK)
+        && win->folder_view
+        && fm_folder_view_get_n_selected_files(win->folder_view) > 0)
+    {
+        GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(w));
+
+        if (focus && !GTK_IS_EDITABLE(focus)
+            && gtk_widget_is_ancestor(focus, GTK_WIDGET(win->folder_view)))
+        {
+            if (modifier == GDK_SHIFT_MASK)
+                on_del(NULL, win);
+            else
+                on_trash(NULL, win);
+            return TRUE;
+        }
+    }
 
     if(modifier == GDK_MOD1_MASK) /* Alt */
     {

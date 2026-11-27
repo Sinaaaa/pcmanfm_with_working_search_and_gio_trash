@@ -857,6 +857,30 @@ void fm_app_config_load_from_profile(FmAppConfig* cfg, const char* name)
 #endif
 }
 
+#if FM_CHECK_VERSION(1, 0, 2)
+/* default columns of the search:// view: path of the containing folder as the
+   last column (it is widened to fit the longest path once a search is done) */
+static char *search_default_columns[] = {
+    "name:448", "size:80", "mtime:150", "dirname:440", NULL
+};
+
+/* saved column lists from before that change (stock libfm set with
+   "desc" and no "dirname", or none at all) are replaced by the default */
+static gboolean _search_columns_outdated(char **columns)
+{
+    gboolean has_desc = FALSE, has_dirname = FALSE;
+
+    for (; columns && *columns; columns++)
+    {
+        if (strncmp(*columns, "desc", 4) == 0 && ((*columns)[4] == '\0' || (*columns)[4] == ':'))
+            has_desc = TRUE;
+        else if (strncmp(*columns, "dirname", 7) == 0 && ((*columns)[7] == '\0' || (*columns)[7] == ':'))
+            has_dirname = TRUE;
+    }
+    return has_desc || !has_dirname;
+}
+#endif
+
 /**
  * fm_app_config_get_config_for_path
  * @path: path to get config
@@ -911,7 +935,14 @@ gboolean fm_app_config_get_config_for_path(FmPath *path, GtkSortType *mode,
         fm_folder_config_close(fc, NULL);
         fc = fm_folder_config_open(sub_path);
         if (!fm_folder_config_is_empty(fc))
+        {
             _parse_config_for_path(fc, mode, by, view_mode, show_hidden, columns);
+#if FM_CHECK_VERSION(1, 0, 2)
+            if (columns && strncmp(fm_path_get_basename(sub_path), "search:", 7) == 0
+                && (*columns == NULL || _search_columns_outdated(*columns)))
+                *columns = search_default_columns;
+#endif
+        }
         /* if path is search://... then use predefined values */
         else if (strncmp(fm_path_get_basename(sub_path), "search:", 7) == 0)
         {
@@ -922,8 +953,7 @@ gboolean fm_app_config_get_config_for_path(FmPath *path, GtkSortType *mode,
 #if FM_CHECK_VERSION(1, 0, 2)
             if (columns)
             {
-                static char *def[] = {"name", "desc", "dirname", "size", "mtime", NULL};
-                *columns = def;
+                *columns = search_default_columns;
             }
 #endif
         }
