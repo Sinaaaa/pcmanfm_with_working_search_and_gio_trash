@@ -1,4 +1,4 @@
-./autogen.sh
-./configure --prefix=/usr/local --with-gtk=3
-Compile the program with configure option --sysconfdir=/etc
+`./autogen.sh`
+`./configure --prefix=/usr/local --with-gtk=3`
+`make -j"$(nproc)"`
 
