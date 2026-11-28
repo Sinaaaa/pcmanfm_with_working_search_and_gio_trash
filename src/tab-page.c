@@ -97,6 +97,7 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
+static void dnd_install_hooks(void);
 
 #if GTK_CHECK_VERSION(3, 0, 0)
 static void fm_tab_page_destroy(GtkWidget *page);
@@ -177,6 +178,8 @@ static void fm_tab_page_class_init(FmTabPageClass *klass)
                     G_TYPE_NONE, 0);
 
     popup_qdata = g_quark_from_static_string("tab-page::popup-filelist");
+
+    dnd_install_hooks();
 }
 
 /* ---- refresh view after drag-and-drop ----
@@ -285,6 +288,187 @@ static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page)
 {
     _detach_drag_end(child, page);
+}
+
+/* ---- drag and drop that cannot get stuck ----
+ *
+ * Under Wayland (GTK 3) a drag whose drop failed, for instance a drop onto the
+ * folder it came from or onto something that doesn't accept it, often never
+ * ends: the compositor doesn't answer, so GTK emits neither "drag-failed" nor
+ * "drag-end". The drag then stays pending: the view keeps a half finished drag
+ * and rubber band state, and the old drop can even be completed minutes or
+ * hours later by the next drag.
+ *
+ * So every drag that starts in this program is remembered (its source
+ * GdkDragContext) until it ends, and a drag that is still open when
+ *  - a mouse button is pressed (impossible during a real drag, the pointer is
+ *    grabbed, so that drag has to be a dead one),
+ *  - a new drag begins, or
+ *  - a few seconds have passed after a drop on one of our own views
+ * is cancelled with gtk_drag_cancel(), which makes GTK emit "drag-failed" and
+ * "drag-end" and release everything; the view refresh after drag-end
+ * (see on_view_drag_end()) then cleans the view.
+ *
+ * This is done with emission hooks, which see the signals of all widgets
+ * before their handlers and don't change what these do.
+ */
+#define DND_DROP_TIMEOUT_S   3  /* a drop on our own view should end the drag by then */
+#define DND_RECENT_US        (3 * G_USEC_PER_SEC)
+
+static GdkDragContext* dnd_active = NULL;  /* source context of the open drag */
+static gint64 dnd_activity = 0;            /* last drag-begin / drag-data-get */
+static guint dnd_watchdog_id = 0;
+
+static void dnd_forget(void)
+{
+    if (dnd_watchdog_id)
+    {
+        g_source_remove(dnd_watchdog_id);
+        dnd_watchdog_id = 0;
+    }
+    if (dnd_active)
+    {
+        g_object_unref(dnd_active);
+        dnd_active = NULL;
+    }
+}
+
+static void dnd_cancel_stale(const char* why)
+{
+#if GTK_CHECK_VERSION(3, 16, 0)
+    GdkDragContext* ctx = dnd_active;
+
+    if (!ctx)
+        return;
+    g_debug("drag and drop: cancelling a drag that never ended (%s)", why);
+    dnd_active = NULL; /* the drag-end this causes must not find it again */
+    if (dnd_watchdog_id)
+    {
+        g_source_remove(dnd_watchdog_id);
+        dnd_watchdog_id = 0;
+    }
+    gtk_drag_cancel(ctx); /* emits drag-failed and drag-end */
+    g_object_unref(ctx);
+#else
+    dnd_forget();
+#endif
+}
+
+/* a popup menu (libfm's "Copy here / Move here" question) is waiting for the user */
+static gboolean dnd_popup_menu_visible(void)
+{
+    GList *tops = gtk_window_list_toplevels(), *l;
+    gboolean found = FALSE;
+
+    for (l = tops; l && !found; l = l->next)
+    {
+        GtkWidget* w = l->data;
+
+        if (GTK_IS_BIN(w) && gtk_widget_get_visible(w))
+        {
+            GtkWidget* child = gtk_bin_get_child(GTK_BIN(w));
+
+            found = child && GTK_IS_MENU(child);
+        }
+    }
+    g_list_free(tops);
+    return found;
+}
+
+static gboolean dnd_watchdog(gpointer data)
+{
+    dnd_watchdog_id = 0;
+    if (!dnd_active)
+        return FALSE;
+    if (dnd_popup_menu_visible()) /* the user is still choosing, look again later */
+        dnd_watchdog_id = g_timeout_add_seconds(3, dnd_watchdog, NULL);
+    else
+        dnd_cancel_stale("no drag-end after the drop");
+    return FALSE;
+}
+
+static void dnd_schedule_check(guint seconds)
+{
+    if (dnd_watchdog_id)
+        g_source_remove(dnd_watchdog_id);
+    dnd_watchdog_id = g_timeout_add_seconds(seconds, dnd_watchdog, NULL);
+}
+
+static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
+                                    const GValue* pv, gpointer data)
+{
+    GdkDragContext* ctx = n > 1 ? g_value_get_object(&pv[1]) : NULL;
+
+    if (!ctx)
+        return TRUE;
+    if (dnd_active && dnd_active != ctx)
+        dnd_cancel_stale("a new drag began");
+    if (dnd_active != ctx)
+        dnd_active = g_object_ref(ctx);
+    dnd_activity = g_get_monotonic_time();
+    return TRUE;
+}
+
+static gboolean dnd_hook_drag_end(GSignalInvocationHint* ihint, guint n,
+                                  const GValue* pv, gpointer data)
+{
+    GdkDragContext* ctx = n > 1 ? g_value_get_object(&pv[1]) : NULL;
+
+    if (ctx && ctx == dnd_active)
+        dnd_forget();
+    return TRUE;
+}
+
+static gboolean dnd_hook_drag_data_get(GSignalInvocationHint* ihint, guint n,
+                                       const GValue* pv, gpointer data)
+{
+    if (dnd_active && n > 1 && g_value_get_object(&pv[1]) == dnd_active)
+        dnd_activity = g_get_monotonic_time();
+    return TRUE;
+}
+
+/* something was dropped on one of our widgets while one of our drags is open */
+static gboolean dnd_hook_drag_drop(GSignalInvocationHint* ihint, guint n,
+                                   const GValue* pv, gpointer data)
+{
+    if (dnd_active)
+        dnd_schedule_check(DND_DROP_TIMEOUT_S);
+    return TRUE;
+}
+
+static gboolean dnd_hook_button_press(GSignalInvocationHint* ihint, guint n,
+                                      const GValue* pv, gpointer data)
+{
+    GdkEvent* ev = n > 1 ? g_value_get_boxed(&pv[1]) : NULL;
+
+    if (!dnd_active || !ev || ev->type != GDK_BUTTON_PRESS)
+        return TRUE;
+    /* no button press can reach a widget during a real drag */
+    if (g_get_monotonic_time() - dnd_activity < DND_RECENT_US)
+        dnd_schedule_check(3); /* the data may still be on its way: give it a moment */
+    else
+        dnd_cancel_stale("a button was pressed while it was still open");
+    return TRUE;
+}
+
+static void dnd_install_hooks(void)
+{
+    static gboolean done = FALSE;
+    GType widget_type = GTK_TYPE_WIDGET;
+
+    if (done)
+        return;
+    done = TRUE;
+    g_signal_add_emission_hook(g_signal_lookup("drag-begin", widget_type), 0,
+                               dnd_hook_drag_begin, NULL, NULL);
+    g_signal_add_emission_hook(g_signal_lookup("drag-end", widget_type), 0,
+                               dnd_hook_drag_end, NULL, NULL);
+    g_signal_add_emission_hook(g_signal_lookup("drag-data-get", widget_type), 0,
+                               dnd_hook_drag_data_get, NULL, NULL);
+    g_signal_add_emission_hook(g_signal_lookup("drag-drop", widget_type), 0,
+                               dnd_hook_drag_drop, NULL, NULL);
+    g_signal_add_emission_hook(g_signal_lookup("button-press-event", widget_type), 0,
+                               dnd_hook_button_press, NULL, NULL);
 }
 
 static void fm_tab_page_finalize(GObject *object)
