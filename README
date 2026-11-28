@@ -1,3 +1,5 @@
+Drag and Drop on wayland seems night unfixable. I guess I should soldier it out with thunar...
+
 pacman -S libfm-gtk3 libfm intltool
 ./autogen.sh
 ./configure --prefix=/usr/local --with-gtk=3
