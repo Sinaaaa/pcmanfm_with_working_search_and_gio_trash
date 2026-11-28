@@ -1,4 +1,6 @@
-`./autogen.sh`
-`./configure --prefix=/usr/local --with-gtk=3`
-`make -j"$(nproc)"`
+pacman -S libfm-gtk3 libfm intltool
+./autogen.sh
+./configure --prefix=/usr/local --with-gtk=3
+make -j"$(nproc)"
+
 
