@@ -77,6 +77,7 @@ static void fm_tab_page_finalize(GObject *object);
 static void fm_tab_page_chdir_without_history(FmTabPage* page, FmPath* path);
 static void on_folder_fs_info(FmFolder* folder, FmTabPage* page);
 static void on_folder_start_loading(FmFolder* folder, FmTabPage* page);
+static void on_icon_size_changed(FmConfig* cfg, FmTabPage* page);
 static void on_folder_finish_loading(FmFolder* folder, FmTabPage* page);
 static void on_folder_removed(FmFolder* folder, FmTabPage* page);
 static void on_folder_unmount(FmFolder* folder, FmTabPage* page);
@@ -195,6 +196,7 @@ static void fm_tab_page_finalize(GObject *object)
 static void free_folder(FmTabPage* page)
 {
     /* page might be just loaded so stop updating it in any case */
+    g_object_set_data(G_OBJECT(page), "fm-thumb-batch", NULL);
     if(page->update_scroll_id)
     {
         g_source_remove(page->update_scroll_id);
@@ -321,6 +323,15 @@ void fm_tab_page_destroy(GtkObject *object)
     g_strfreev(page->columns);
     page->columns = NULL;
 #endif
+    g_object_set_data(G_OBJECT(page), "fm-thumb-batch", NULL);
+    {
+        guint zoom_id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), "fm-thumb-zoom-timeout"));
+
+        if (zoom_id)
+            g_source_remove(zoom_id);
+        g_object_set_data(G_OBJECT(page), "fm-thumb-zoom-timeout", NULL);
+    }
+    g_signal_handlers_disconnect_by_func(fm_config, on_icon_size_changed, page);
     if(page->update_scroll_id)
     {
         g_source_remove(page->update_scroll_id);
@@ -615,6 +626,170 @@ static void on_folder_start_loading(FmFolder* folder, FmTabPage* page)
         fm_folder_view_set_model(fv, NULL);
 }
 
+/* ---- smoother loading of many thumbnails ----
+ *
+ * Every thumbnail that libfm finishes loading is announced to the folder view
+ * with its own "row-changed" signal, and each of them makes an icon view
+ * invalidate and re-layout the item and repaint. For hundreds of thumbnails
+ * arriving within a second or two this shows up as flickering and stutter.
+ *
+ * So, for a little while after a big folder has been shown in an icon view,
+ * the view's own row-changed handler is blocked and the view is repainted a
+ * few times per second instead (painting asks the model for the current icons,
+ * so thumbnails appear as they arrive). The handler is released again as soon
+ * as no more changes arrive. Row insertions and deletions are never blocked.
+ * If the view's handler can't be found, nothing is changed at all.
+ */
+#define THUMB_BATCH_KEY "fm-thumb-batch"
+#define THUMB_BATCH_TICK_MS 120
+#define THUMB_BATCH_MIN_ROWS 60
+#define THUMB_BATCH_MIN_US 1000000   /* keep going at least this long ... */
+#define THUMB_BATCH_QUIET_US 400000  /* ... until this long without changes */
+#define THUMB_BATCH_MAX_US 10000000  /* but never longer than this */
+
+typedef struct
+{
+    FmTabPage* page;
+    GtkTreeModel* model; /* weak pointers */
+    GtkWidget* view;
+    guint sig_row_changed;
+    gulong own_handler;
+    guint tick_id;
+    gboolean blocked;
+    guint n_events, n_drawn;
+    gint64 start, last_event;
+} ThumbBatch;
+
+static void thumb_batch_free(gpointer data)
+{
+    ThumbBatch* tb = data;
+
+    if (tb->tick_id)
+        g_source_remove(tb->tick_id);
+    if (tb->model)
+    {
+        if (tb->blocked && tb->view)
+            g_signal_handlers_unblock_matched(tb->model, G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DATA,
+                                              tb->sig_row_changed, 0, NULL, NULL, tb->view);
+        if (tb->own_handler)
+            g_signal_handler_disconnect(tb->model, tb->own_handler);
+        g_object_remove_weak_pointer(G_OBJECT(tb->model), (gpointer*)&tb->model);
+    }
+    if (tb->view)
+    {
+        gtk_widget_queue_draw(tb->view); /* show whatever arrived last */
+        g_object_remove_weak_pointer(G_OBJECT(tb->view), (gpointer*)&tb->view);
+    }
+    g_free(tb);
+}
+
+static void on_thumb_batch_row_changed(GtkTreeModel* model, GtkTreePath* path,
+                                       GtkTreeIter* iter, ThumbBatch* tb)
+{
+    tb->n_events++;
+    tb->last_event = g_get_monotonic_time();
+}
+
+static gboolean thumb_batch_tick(gpointer data)
+{
+    ThumbBatch* tb = data;
+    FmTabPage* page = tb->page;
+    gint64 now = g_get_monotonic_time();
+    gboolean done = !tb->model || !tb->view || !page->folder_view
+                    || (GtkTreeModel*)fm_folder_view_get_model(page->folder_view) != tb->model;
+
+    if (!done)
+    {
+        if (tb->n_events != tb->n_drawn)
+        {
+            tb->n_drawn = tb->n_events;
+            gtk_widget_queue_draw(tb->view);
+        }
+        done = (now - tb->start > THUMB_BATCH_MIN_US && now - tb->last_event > THUMB_BATCH_QUIET_US)
+               || now - tb->start > THUMB_BATCH_MAX_US;
+    }
+    if (done)
+    {
+        g_debug("thumbnail batching done: %u row changes in %.1f s",
+                tb->n_events, (now - tb->start) / 1e6);
+        tb->tick_id = 0; /* we are returning FALSE, so don't remove it again */
+        g_object_set_data(G_OBJECT(page), THUMB_BATCH_KEY, NULL); /* frees tb, unblocks */
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void thumb_batch_start(FmTabPage* page)
+{
+    FmTabPage* p = page;
+    GtkTreeModel* model;
+    GtkWidget* inner;
+    ThumbBatch* tb;
+    guint sig = g_signal_lookup("row-changed", GTK_TYPE_TREE_MODEL);
+
+    g_object_set_data(G_OBJECT(p), THUMB_BATCH_KEY, NULL); /* stop a previous one */
+    if (!p->folder_view || !GTK_IS_BIN(p->folder_view))
+        return;
+    model = (GtkTreeModel*)fm_folder_view_get_model(p->folder_view);
+    inner = gtk_bin_get_child(GTK_BIN(p->folder_view));
+    if (inner && GTK_IS_VIEWPORT(inner))
+        inner = gtk_bin_get_child(GTK_BIN(inner));
+    /* the detailed list view copes fine, this is for the icon views */
+    if (!model || !inner || GTK_IS_TREE_VIEW(inner)
+        || gtk_tree_model_iter_n_children(model, NULL) < THUMB_BATCH_MIN_ROWS)
+        return;
+
+    if (g_signal_handlers_block_matched(model, G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DATA,
+                                        sig, 0, NULL, NULL, inner) == 0)
+        return; /* the view's handler wasn't found: leave everything as it is */
+
+    tb = g_new0(ThumbBatch, 1);
+    tb->page = p;
+    tb->model = model;
+    tb->view = inner;
+    tb->sig_row_changed = sig;
+    tb->blocked = TRUE;
+    tb->start = tb->last_event = g_get_monotonic_time();
+    g_object_add_weak_pointer(G_OBJECT(model), (gpointer*)&tb->model);
+    g_object_add_weak_pointer(G_OBJECT(inner), (gpointer*)&tb->view);
+    tb->own_handler = g_signal_connect(model, "row-changed",
+                                       G_CALLBACK(on_thumb_batch_row_changed), tb);
+    tb->tick_id = g_timeout_add(THUMB_BATCH_TICK_MS, thumb_batch_tick, tb);
+    g_object_set_data_full(G_OBJECT(p), THUMB_BATCH_KEY, tb, thumb_batch_free);
+    g_debug("thumbnail batching started (%d rows)", gtk_tree_model_iter_n_children(model, NULL));
+}
+
+/* Zooming changes the icon size, after which libfm loads all thumbnails again
+ * at the new size: the same burst as when a folder is opened. Config changes
+ * come in one per zoom step; a short delay lets libfm apply the new size first,
+ * and a batch that is already running is extended instead of restarted. */
+#define THUMB_ZOOM_KEY "fm-thumb-zoom-timeout"
+
+static gboolean thumb_batch_zoom_cb(gpointer data)
+{
+    FmTabPage* page = data;
+    ThumbBatch* tb;
+
+    g_object_set_data(G_OBJECT(page), THUMB_ZOOM_KEY, NULL);
+    if (!page->folder_view)
+        return FALSE;
+    tb = g_object_get_data(G_OBJECT(page), THUMB_BATCH_KEY);
+    if (tb && tb->model && tb->view
+        && (GtkTreeModel*)fm_folder_view_get_model(page->folder_view) == tb->model)
+        tb->start = tb->last_event = g_get_monotonic_time(); /* keep batching */
+    else
+        thumb_batch_start(page);
+    return FALSE;
+}
+
+static void on_icon_size_changed(FmConfig* cfg, FmTabPage* page)
+{
+    if (g_object_get_data(G_OBJECT(page), THUMB_ZOOM_KEY))
+        return; /* already scheduled */
+    g_object_set_data(G_OBJECT(page), THUMB_ZOOM_KEY,
+                      GUINT_TO_POINTER(g_timeout_add(40, thumb_batch_zoom_cb, page)));
+}
+
 static gboolean update_scroll(gpointer data)
 {
     FmTabPage* page = data;
@@ -625,6 +800,7 @@ static gboolean update_scroll(gpointer data)
 
     if (g_source_is_destroyed(g_main_current_source()))
         return FALSE;
+    thumb_batch_start(page);
     scroll = GTK_SCROLLED_WINDOW(page->folder_view);
 #if !FM_CHECK_VERSION(1, 0, 2)
     item = fm_nav_history_get_cur(page->nav_history);
@@ -1018,77 +1194,6 @@ static gboolean on_paned_draw(GtkWidget *w, cairo_t *cr, PanedDrag *pd)
 }
 #endif /* GTK >= 3 */
 
-#if GTK_CHECK_VERSION(3, 22, 0)
-/* ---- keep popup menus inside the application window ----
- *
- * libfm pops up its context menus with the deprecated gtk_menu_popup() and no
- * position, so GTK only keeps them on the *screen*: close to the bottom of the
- * window they stick out of it. The executable's own gtk_menu_popup() is
- * preferred by the dynamic linker over GTK's, so libfm's calls end up here.
- * We know the pointer and the real height of the finished menu, so the menu is
- * placed with gtk_menu_popup_at_rect(): at the pointer, or, when it would not
- * fit below it, centred vertically on the pointer and kept inside the window. Everything that is
- * not a plain pointer-anchored popup over the main window goes to GTK as usual.
- */
-#define FM_POPUP_MARGIN 6
-
-__attribute__((visibility("default")))
-void gtk_menu_popup(GtkMenu *menu, GtkWidget *parent_menu_shell,
-                    GtkWidget *parent_menu_item, GtkMenuPositionFunc func,
-                    gpointer data, guint button, guint32 activate_time)
-{
-    FmMainWin* main_win = NULL;
-    GdkWindow* gw = NULL;
-
-    if (func == NULL && parent_menu_shell == NULL && parent_menu_item == NULL)
-        main_win = fm_main_win_get_last_active();
-    if (main_win)
-        gw = gtk_widget_get_window(GTK_WIDGET(main_win));
-    if (gw)
-    {
-        GdkSeat* seat = gdk_display_get_default_seat(gdk_window_get_display(gw));
-        GdkDevice* ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
-        gint x, y, win_w = gdk_window_get_width(gw), win_h = gdk_window_get_height(gw);
-
-        if (ptr)
-        {
-            gdk_window_get_device_position(gw, ptr, &x, &y, NULL);
-            if (x >= 0 && y >= 0 && x < win_w && y < win_h) /* pointer is in the window */
-            {
-                GdkRectangle rect;
-                GdkEvent* ev;
-                gint menu_h = 0;
-
-                gtk_widget_get_preferred_height(GTK_WIDGET(menu), NULL, &menu_h);
-                rect.x = x;
-                rect.y = y;
-                rect.width = rect.height = 1;
-                if (y + menu_h > win_h - FM_POPUP_MARGIN)
-                {
-                    /* not enough room below: centre the menu vertically on the
-                       pointer, then pull it back into the window if needed */
-                    rect.y = y - menu_h / 2;
-                    if (rect.y + menu_h > win_h - FM_POPUP_MARGIN)
-                        rect.y = win_h - FM_POPUP_MARGIN - menu_h;
-                    if (rect.y < 0)
-                        rect.y = 0;
-                }
-                g_debug("menu popup: pointer y=%d menu height=%d window height=%d -> y=%d",
-                        y, menu_h, win_h, rect.y);
-                ev = gtk_get_current_event();
-                gtk_menu_popup_at_rect(menu, gw, &rect, GDK_GRAVITY_NORTH_WEST,
-                                       GDK_GRAVITY_NORTH_WEST, ev);
-                if (ev)
-                    gdk_event_free(ev);
-                return;
-            }
-        }
-    }
-    gtk_menu_popup_for_device(menu, NULL, parent_menu_shell, parent_menu_item,
-                              func, data, NULL, button, activate_time);
-}
-#endif /* GTK >= 3.22 */
-
 static void fm_tab_page_init(FmTabPage *page)
 {
     GtkPaned* paned = GTK_PANED(page);
@@ -1130,6 +1235,11 @@ static void fm_tab_page_init(FmTabPage *page)
     gtk_box_pack_start(page->views, GTK_WIDGET(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
     focus_chain = g_list_prepend(focus_chain, page->views);
+
+    /* batch thumbnail updates also after zooming, see thumb_batch_start() */
+    g_signal_connect(fm_config, "changed::big_icon_size", G_CALLBACK(on_icon_size_changed), page);
+    g_signal_connect(fm_config, "changed::small_icon_size", G_CALLBACK(on_icon_size_changed), page);
+    g_signal_connect(fm_config, "changed::thumbnail_size", G_CALLBACK(on_icon_size_changed), page);
 
 #if GTK_CHECK_VERSION(3, 0, 0)
     {
