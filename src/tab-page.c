@@ -790,6 +790,23 @@ static void on_icon_size_changed(FmConfig* cfg, FmTabPage* page)
                       GUINT_TO_POINTER(g_timeout_add(40, thumb_batch_zoom_cb, page)));
 }
 
+/* After a zoom only the thumbnails of the visible rows are loaded; the others
+ * are loaded when they scroll into view, i.e. later and one at a time. So while
+ * the view is being scrolled, batching is kept running (or started). */
+static void on_view_scrolled(GtkAdjustment* adj, FmTabPage* page)
+{
+    ThumbBatch* tb;
+
+    if (!page->folder_view)
+        return;
+    tb = g_object_get_data(G_OBJECT(page), THUMB_BATCH_KEY);
+    if (tb && tb->model && tb->view
+        && (GtkTreeModel*)fm_folder_view_get_model(page->folder_view) == tb->model)
+        tb->start = tb->last_event = g_get_monotonic_time(); /* keep batching */
+    else
+        thumb_batch_start(page);
+}
+
 static gboolean update_scroll(gpointer data)
 {
     FmTabPage* page = data;
@@ -1240,6 +1257,9 @@ static void fm_tab_page_init(FmTabPage *page)
     g_signal_connect(fm_config, "changed::big_icon_size", G_CALLBACK(on_icon_size_changed), page);
     g_signal_connect(fm_config, "changed::small_icon_size", G_CALLBACK(on_icon_size_changed), page);
     g_signal_connect(fm_config, "changed::thumbnail_size", G_CALLBACK(on_icon_size_changed), page);
+    /* ... and while scrolling, when thumbnails of newly visible rows are loaded */
+    g_signal_connect_object(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(folder_view)),
+                            "value-changed", G_CALLBACK(on_view_scrolled), page, 0);
 
 #if GTK_CHECK_VERSION(3, 0, 0)
     {
