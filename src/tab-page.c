@@ -823,9 +823,9 @@ static void on_open_folder_in_terminal(GtkAction* act, FmMainWin* win)
 }
 
 /* folder view popups */
-static void update_files_popup(FmFolderView* fv, GtkWindow* win,
-                               GtkUIManager* ui, GtkActionGroup* act_grp,
-                               FmFileInfoList* files)
+static void _update_files_popup_items(FmFolderView* fv, GtkWindow* win,
+                                      GtkUIManager* ui, GtkActionGroup* act_grp,
+                                      FmFileInfoList* files)
 {
     GList* l;
     gboolean all_native = TRUE;
@@ -859,6 +859,56 @@ static gboolean open_folder_func(GAppLaunchContext* ctx, GList* folder_infos, gp
         fm_main_win_add_tab(win, fm_file_info_get_path(fi));
     }
     return TRUE;
+}
+
+#if GTK_CHECK_VERSION(3, 22, 0)
+/* Make the file context menu fit into the application window: if it would
+ * stick out below the window, move it up (as far as the window top if need be).
+ * The menu is popped up by libfm after the update hook ran, so the position
+ * is only influenced through GtkMenu's "rect-anchor-dy" property. */
+static void _fit_popup_in_window(GtkWindow* win, GtkUIManager* ui)
+{
+    GtkWidget* menu = gtk_ui_manager_get_widget(ui, "/popup");
+    GdkWindow* gw = gtk_widget_get_window(GTK_WIDGET(win));
+    GdkSeat* seat;
+    GdkDevice* ptr;
+    gint x, y, win_h, menu_h = 0, dy;
+
+    if (!menu || !GTK_IS_MENU(menu) || !gw
+        || !g_object_class_find_property(G_OBJECT_GET_CLASS(menu), "rect-anchor-dy"))
+        return;
+    seat = gdk_display_get_default_seat(gdk_window_get_display(gw));
+    ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+    if (!ptr)
+        return;
+    gdk_window_get_device_position(gw, ptr, &x, &y, NULL);
+    win_h = gdk_window_get_height(gw);
+    gtk_widget_get_preferred_height(menu, NULL, &menu_h);
+
+    dy = 0;
+    if (y + menu_h > win_h)
+    {
+        dy = win_h - (y + menu_h); /* negative: up */
+        if (y + dy < 0)
+            dy = -y;               /* taller than the window: align to top */
+    }
+    g_debug("file menu: pointer y=%d, menu height=%d, window height=%d -> dy=%d",
+            y, menu_h, win_h, dy);
+    g_object_set(menu, "rect-anchor-dy", dy, NULL);
+    if (dy != 0) /* don't let it be flipped over the pointer on top of our shift */
+        g_object_set(menu, "anchor-hints",
+                     GDK_ANCHOR_FLIP_X | GDK_ANCHOR_SLIDE | GDK_ANCHOR_RESIZE, NULL);
+}
+#endif
+
+static void update_files_popup(FmFolderView* fv, GtkWindow* win,
+                               GtkUIManager* ui, GtkActionGroup* act_grp,
+                               FmFileInfoList* files)
+{
+    _update_files_popup_items(fv, win, ui, act_grp, files);
+#if GTK_CHECK_VERSION(3, 22, 0)
+    _fit_popup_in_window(win, ui);
+#endif
 }
 
 #if FM_CHECK_VERSION(1, 2, 0)
@@ -912,6 +962,112 @@ static gboolean on_drag_motion(FmTabLabel *label, GdkDragContext *drag_context,
     return TRUE;
 }
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+/* ---- cheap dragging of the divider between side pane and folder view ----
+ *
+ * A GtkPaned resizes both panes on every motion event while its divider is
+ * dragged, and a big folder view is re-laid out and redrawn each time, which
+ * makes the UI freeze. Instead a thin guide line follows the mouse while the
+ * button is held and the panes are resized only once, on button release.
+ */
+typedef struct
+{
+    gboolean dragging;
+    gint start_x_root;
+    gint start_pos;
+    gint pending_pos; /* wanted position of the divider */
+} PanedDrag;
+
+#define PANED_GUIDE_WIDTH 3
+
+/* x of the guide line (left edge) in the widget's coordinates */
+static gint _paned_guide_x(GtkWidget *w, gint pos)
+{
+    gint handle_size = 5;
+
+    gtk_widget_style_get(w, "handle-size", &handle_size, NULL);
+    return (gint)gtk_container_get_border_width(GTK_CONTAINER(w)) + pos
+           + (handle_size - PANED_GUIDE_WIDTH) / 2;
+}
+
+/* Repaint the whole paned instead of just a strip around the guide: partial
+ * invalidation left parts of the old line behind. Repainting is cheap compared
+ * to the relayout of a resize and GTK coalesces it to one per frame. */
+static void _paned_queue_guide(GtkWidget *w, gint pos)
+{
+    gtk_widget_queue_draw(w);
+}
+
+static gboolean on_paned_button_press(GtkWidget *w, GdkEventButton *evt, PanedDrag *pd)
+{
+    GtkPaned *paned = GTK_PANED(w);
+
+    if (evt->button == 1 && evt->type == GDK_BUTTON_PRESS
+        && evt->window == gtk_paned_get_handle_window(paned))
+    {
+        pd->dragging = TRUE;
+        pd->start_x_root = (gint)evt->x_root;
+        pd->start_pos = pd->pending_pos = gtk_paned_get_position(paned);
+    }
+    return FALSE; /* let GtkPaned start its own drag (grab, cursor, ...) */
+}
+
+static gboolean on_paned_motion(GtkWidget *w, GdkEventMotion *evt, PanedDrag *pd)
+{
+    gint min_pos = 0, max_pos = G_MAXINT, pos, delta;
+
+    if (!pd->dragging)
+        return FALSE;
+    if (!(evt->state & GDK_BUTTON1_MASK))
+    {
+        pd->dragging = FALSE;
+        return FALSE;
+    }
+    delta = (gint)evt->x_root - pd->start_x_root;
+    if (gtk_widget_get_direction(w) == GTK_TEXT_DIR_RTL)
+        delta = -delta;
+    pos = pd->start_pos + delta;
+    g_object_get(w, "min-position", &min_pos, "max-position", &max_pos, NULL);
+    pos = CLAMP(pos, min_pos, max_pos);
+    if (pos != pd->pending_pos)
+    {
+        _paned_queue_guide(w, pd->pending_pos); /* erase old line */
+        pd->pending_pos = pos;
+        _paned_queue_guide(w, pos);
+    }
+    return TRUE; /* swallow: don't resize the panes at every step */
+}
+
+static gboolean on_paned_button_release(GtkWidget *w, GdkEventButton *evt, PanedDrag *pd)
+{
+    if (pd->dragging && evt->button == 1)
+    {
+        pd->dragging = FALSE;
+        _paned_queue_guide(w, pd->pending_pos);
+        if (pd->pending_pos != pd->start_pos)
+            gtk_paned_set_position(GTK_PANED(w), pd->pending_pos); /* the only resize */
+    }
+    return FALSE;
+}
+
+/* runs after GtkPaned has drawn itself and its children */
+static gboolean on_paned_draw(GtkWidget *w, cairo_t *cr, PanedDrag *pd)
+{
+    GdkRGBA color;
+
+    if (pd->dragging)
+    {
+        gtk_style_context_get_color(gtk_widget_get_style_context(w),
+                                    GTK_STATE_FLAG_NORMAL, &color);
+        cairo_set_source_rgba(cr, color.red, color.green, color.blue, 0.65);
+        cairo_rectangle(cr, _paned_guide_x(w, pd->pending_pos), 0,
+                        PANED_GUIDE_WIDTH, gtk_widget_get_allocated_height(w));
+        cairo_fill(cr);
+    }
+    return FALSE;
+}
+#endif /* GTK >= 3 */
+
 static void fm_tab_page_init(FmTabPage *page)
 {
     GtkPaned* paned = GTK_PANED(page);
@@ -953,6 +1109,19 @@ static void fm_tab_page_init(FmTabPage *page)
     gtk_box_pack_start(page->views, GTK_WIDGET(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
     focus_chain = g_list_prepend(focus_chain, page->views);
+
+#if GTK_CHECK_VERSION(3, 0, 0)
+    {
+        /* cheap divider dragging, see above; freed together with the page */
+        PanedDrag *pd = g_new0(PanedDrag, 1);
+
+        g_object_set_data_full(G_OBJECT(page), "fm-paned-drag", pd, g_free);
+        g_signal_connect(page, "button-press-event", G_CALLBACK(on_paned_button_press), pd);
+        g_signal_connect(page, "motion-notify-event", G_CALLBACK(on_paned_motion), pd);
+        g_signal_connect(page, "button-release-event", G_CALLBACK(on_paned_button_release), pd);
+        g_signal_connect_after(page, "draw", G_CALLBACK(on_paned_draw), pd);
+    }
+#endif
 
     /* We need this to change tab order to focus folder view before left pane. */
     gtk_container_set_focus_chain(GTK_CONTAINER(page), focus_chain);
