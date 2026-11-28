@@ -823,9 +823,9 @@ static void on_open_folder_in_terminal(GtkAction* act, FmMainWin* win)
 }
 
 /* folder view popups */
-static void _update_files_popup_items(FmFolderView* fv, GtkWindow* win,
-                                      GtkUIManager* ui, GtkActionGroup* act_grp,
-                                      FmFileInfoList* files)
+static void update_files_popup(FmFolderView* fv, GtkWindow* win,
+                               GtkUIManager* ui, GtkActionGroup* act_grp,
+                               FmFileInfoList* files)
 {
     GList* l;
     gboolean all_native = TRUE;
@@ -859,56 +859,6 @@ static gboolean open_folder_func(GAppLaunchContext* ctx, GList* folder_infos, gp
         fm_main_win_add_tab(win, fm_file_info_get_path(fi));
     }
     return TRUE;
-}
-
-#if GTK_CHECK_VERSION(3, 22, 0)
-/* Make the file context menu fit into the application window: if it would
- * stick out below the window, move it up (as far as the window top if need be).
- * The menu is popped up by libfm after the update hook ran, so the position
- * is only influenced through GtkMenu's "rect-anchor-dy" property. */
-static void _fit_popup_in_window(GtkWindow* win, GtkUIManager* ui)
-{
-    GtkWidget* menu = gtk_ui_manager_get_widget(ui, "/popup");
-    GdkWindow* gw = gtk_widget_get_window(GTK_WIDGET(win));
-    GdkSeat* seat;
-    GdkDevice* ptr;
-    gint x, y, win_h, menu_h = 0, dy;
-
-    if (!menu || !GTK_IS_MENU(menu) || !gw
-        || !g_object_class_find_property(G_OBJECT_GET_CLASS(menu), "rect-anchor-dy"))
-        return;
-    seat = gdk_display_get_default_seat(gdk_window_get_display(gw));
-    ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
-    if (!ptr)
-        return;
-    gdk_window_get_device_position(gw, ptr, &x, &y, NULL);
-    win_h = gdk_window_get_height(gw);
-    gtk_widget_get_preferred_height(menu, NULL, &menu_h);
-
-    dy = 0;
-    if (y + menu_h > win_h)
-    {
-        dy = win_h - (y + menu_h); /* negative: up */
-        if (y + dy < 0)
-            dy = -y;               /* taller than the window: align to top */
-    }
-    g_debug("file menu: pointer y=%d, menu height=%d, window height=%d -> dy=%d",
-            y, menu_h, win_h, dy);
-    g_object_set(menu, "rect-anchor-dy", dy, NULL);
-    if (dy != 0) /* don't let it be flipped over the pointer on top of our shift */
-        g_object_set(menu, "anchor-hints",
-                     GDK_ANCHOR_FLIP_X | GDK_ANCHOR_SLIDE | GDK_ANCHOR_RESIZE, NULL);
-}
-#endif
-
-static void update_files_popup(FmFolderView* fv, GtkWindow* win,
-                               GtkUIManager* ui, GtkActionGroup* act_grp,
-                               FmFileInfoList* files)
-{
-    _update_files_popup_items(fv, win, ui, act_grp, files);
-#if GTK_CHECK_VERSION(3, 22, 0)
-    _fit_popup_in_window(win, ui);
-#endif
 }
 
 #if FM_CHECK_VERSION(1, 2, 0)
@@ -1067,6 +1017,77 @@ static gboolean on_paned_draw(GtkWidget *w, cairo_t *cr, PanedDrag *pd)
     return FALSE;
 }
 #endif /* GTK >= 3 */
+
+#if GTK_CHECK_VERSION(3, 22, 0)
+/* ---- keep popup menus inside the application window ----
+ *
+ * libfm pops up its context menus with the deprecated gtk_menu_popup() and no
+ * position, so GTK only keeps them on the *screen*: close to the bottom of the
+ * window they stick out of it. The executable's own gtk_menu_popup() is
+ * preferred by the dynamic linker over GTK's, so libfm's calls end up here.
+ * We know the pointer and the real height of the finished menu, so the menu is
+ * placed with gtk_menu_popup_at_rect(): at the pointer, or, when it would not
+ * fit below it, centred vertically on the pointer and kept inside the window. Everything that is
+ * not a plain pointer-anchored popup over the main window goes to GTK as usual.
+ */
+#define FM_POPUP_MARGIN 6
+
+__attribute__((visibility("default")))
+void gtk_menu_popup(GtkMenu *menu, GtkWidget *parent_menu_shell,
+                    GtkWidget *parent_menu_item, GtkMenuPositionFunc func,
+                    gpointer data, guint button, guint32 activate_time)
+{
+    FmMainWin* main_win = NULL;
+    GdkWindow* gw = NULL;
+
+    if (func == NULL && parent_menu_shell == NULL && parent_menu_item == NULL)
+        main_win = fm_main_win_get_last_active();
+    if (main_win)
+        gw = gtk_widget_get_window(GTK_WIDGET(main_win));
+    if (gw)
+    {
+        GdkSeat* seat = gdk_display_get_default_seat(gdk_window_get_display(gw));
+        GdkDevice* ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+        gint x, y, win_w = gdk_window_get_width(gw), win_h = gdk_window_get_height(gw);
+
+        if (ptr)
+        {
+            gdk_window_get_device_position(gw, ptr, &x, &y, NULL);
+            if (x >= 0 && y >= 0 && x < win_w && y < win_h) /* pointer is in the window */
+            {
+                GdkRectangle rect;
+                GdkEvent* ev;
+                gint menu_h = 0;
+
+                gtk_widget_get_preferred_height(GTK_WIDGET(menu), NULL, &menu_h);
+                rect.x = x;
+                rect.y = y;
+                rect.width = rect.height = 1;
+                if (y + menu_h > win_h - FM_POPUP_MARGIN)
+                {
+                    /* not enough room below: centre the menu vertically on the
+                       pointer, then pull it back into the window if needed */
+                    rect.y = y - menu_h / 2;
+                    if (rect.y + menu_h > win_h - FM_POPUP_MARGIN)
+                        rect.y = win_h - FM_POPUP_MARGIN - menu_h;
+                    if (rect.y < 0)
+                        rect.y = 0;
+                }
+                g_debug("menu popup: pointer y=%d menu height=%d window height=%d -> y=%d",
+                        y, menu_h, win_h, rect.y);
+                ev = gtk_get_current_event();
+                gtk_menu_popup_at_rect(menu, gw, &rect, GDK_GRAVITY_NORTH_WEST,
+                                       GDK_GRAVITY_NORTH_WEST, ev);
+                if (ev)
+                    gdk_event_free(ev);
+                return;
+            }
+        }
+    }
+    gtk_menu_popup_for_device(menu, NULL, parent_menu_shell, parent_menu_item,
+                              func, data, NULL, button, activate_time);
+}
+#endif /* GTK >= 3.22 */
 
 static void fm_tab_page_init(FmTabPage *page)
 {
