@@ -130,6 +130,8 @@ static void on_location(GtkAction* act, FmMainWin* win);
 static void on_size_increment(GtkAction *act, FmMainWin *win);
 static void on_size_decrement(GtkAction *act, FmMainWin *win);
 static void on_size_default(GtkAction *act, FmMainWin *win);
+static void update_zoom_buttons(FmMainWin* win);
+static void on_zoom_button_clicked(GtkToolButton* btn, FmMainWin* win);
 
 static void on_notebook_switch_page(GtkNotebook* nb, gpointer* page, guint num, FmMainWin* win);
 static void on_notebook_page_added(GtkNotebook* nb, GtkWidget* page, guint num, FmMainWin* win);
@@ -978,6 +980,31 @@ static void fm_main_win_init(FmMainWin *win)
     gtk_container_add(GTK_CONTAINER(toolitem), GTK_WIDGET(pathbox));
     gtk_tool_item_set_expand(toolitem, TRUE);
     gtk_toolbar_insert(win->toolbar, toolitem, gtk_toolbar_get_n_items(win->toolbar) - 1);
+
+    /* icon size buttons S / M / XL between the location bar and the Go button */
+    {
+        static const char* const labels[] = { "S", "M", "XL" };
+        GtkToolItem** buttons = g_new0(GtkToolItem*, 3);
+        GSList* group = NULL;
+        guint i;
+
+        buttons[0] = buttons[1] = buttons[2] = NULL;
+        for (i = 0; i < 3; i++)
+        {
+            GtkToolItem* btn = gtk_radio_tool_button_new(group);
+
+            group = gtk_radio_tool_button_get_group(GTK_RADIO_TOOL_BUTTON(btn));
+            gtk_tool_button_set_icon_widget(GTK_TOOL_BUTTON(btn), gtk_label_new(labels[i]));
+            gtk_tool_item_set_tooltip_text(btn, i == 0 ? _("Small icons") :
+                                                i == 1 ? _("Medium icons") : _("Extra large icons"));
+            g_object_set_data(G_OBJECT(btn), "fm-zoom-level", GUINT_TO_POINTER(i));
+            g_signal_connect(btn, "clicked", G_CALLBACK(on_zoom_button_clicked), win);
+            gtk_toolbar_insert(win->toolbar, btn, gtk_toolbar_get_n_items(win->toolbar) - 1);
+            gtk_widget_show_all(GTK_WIDGET(btn));
+            buttons[i] = btn;
+        }
+        g_object_set_data_full(G_OBJECT(win), "fm-zoom-buttons", buttons, g_free);
+    }
     g_signal_connect(app_config, "changed::toolsbar",
                      G_CALLBACK(on_toolsbar_changed), win);
 
@@ -1663,6 +1690,8 @@ static void on_change_mode(GtkRadioAction* act, GtkRadioAction *cur, FmMainWin* 
     if (win->in_update)
         return;
     fm_standard_view_set_mode(FM_STANDARD_VIEW(win->folder_view), mode);
+    fm_tab_page_zoom_refresh(win->current_page);
+    update_zoom_buttons(win);
     if (win->current_page->own_config)
         fm_app_config_save_config_for_path(fm_folder_view_get_cwd(win->folder_view),
                                            win->current_page->sort_type,
@@ -1812,6 +1841,7 @@ static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win)
 #else
                                            page->show_hidden, NULL);
 #endif
+        fm_tab_page_preserve_zoom(page);
     }
     else if (page->own_config) /* attribute removed */
     {
@@ -1821,6 +1851,8 @@ static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win)
         page->columns = NULL;
 #endif
         fm_app_config_clear_config_for_path(fm_folder_view_get_cwd(fv));
+        fm_tab_page_zoom_refresh(page); /* back to the general icon size */
+        update_zoom_buttons(win);
     }
 }
 
@@ -2294,166 +2326,74 @@ static void bounce_action(GtkAction* act, FmMainWin* win)
     gtk_window_set_focus(window, current_focus);
 }
 
-static guint icon_sizes[] =
+/* Icon size: three levels only. Changing the size rebuilds the view, see
+ * fm_tab_page_set_zoom_size(); with preserved folder settings it is stored for
+ * the folder only. */
+static const guint zoom_sizes[3] = { 24, 64, 128 };
+
+static guint zoom_level_for_size(guint size)
 {
-    8,
-    10,
-    12, /* 12.6 */
-    16,
-    20,
-    24, /* 25.2 */
-    32,
-    40,
-    48, /* 50.4 */
-    64,
-    80,
-    96, /* 101 */
-    128, /* 127 */
-    160,
-    192, /* 202 */
-    256, /* 254 */
-    320,
-    400, /* 403 */
-    512
-};
+    if (size < 44)
+        return 0;
+    return size < 96 ? 1 : 2;
+}
+
+static void update_zoom_buttons(FmMainWin* win)
+{
+    GtkToolItem** buttons = g_object_get_data(G_OBJECT(win), "fm-zoom-buttons");
+    guint size;
+
+    if (!buttons || !win->current_page)
+        return;
+    size = fm_tab_page_get_zoom_size(win->current_page);
+    if (size == 0)
+        return;
+    win->in_update = TRUE;
+    gtk_toggle_tool_button_set_active(GTK_TOGGLE_TOOL_BUTTON(buttons[zoom_level_for_size(size)]), TRUE);
+    win->in_update = FALSE;
+}
+
+static void set_zoom_level(FmMainWin* win, guint level)
+{
+    if (level > 2 || !win->current_page)
+        return;
+    fm_tab_page_set_zoom_size(win->current_page, zoom_sizes[level]);
+    update_zoom_buttons(win);
+}
+
+static void on_zoom_button_clicked(GtkToolButton* btn, FmMainWin* win)
+{
+    if (win->in_update)
+        return;
+    set_zoom_level(win, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(btn), "fm-zoom-level")));
+}
+
+static void step_zoom(FmMainWin* win, int delta)
+{
+    guint level;
+
+    if (!win->current_page || fm_tab_page_get_zoom_size(win->current_page) == 0)
+        return;
+    level = zoom_level_for_size(fm_tab_page_get_zoom_size(win->current_page));
+    if (delta < 0 && level > 0)
+        set_zoom_level(win, level - 1);
+    else if (delta > 0 && level < 2)
+        set_zoom_level(win, level + 1);
+}
 
 static void on_size_decrement(GtkAction *act, FmMainWin *win)
 {
-    FmStandardViewMode mode;
-    guint size, i;
-
-    if (win->folder_view == NULL)
-        return;
-    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(win->folder_view));
-    switch (mode)
-    {
-    case FM_FV_ICON_VIEW:
-        size = fm_config->big_icon_size;
-        if (size < 24)
-            return;
-        break;
-    case FM_FV_COMPACT_VIEW:
-    case FM_FV_LIST_VIEW:
-        size = fm_config->small_icon_size;
-        if (size < 10)
-            return;
-        break;
-    case FM_FV_THUMBNAIL_VIEW:
-        size = fm_config->thumbnail_size;
-        if (size < 64)
-            return;
-        break;
-    default:
-        return;
-    }
-    for (i = G_N_ELEMENTS(icon_sizes); i > 0; )
-    {
-        i--;
-        if (icon_sizes[i] < size)
-            break;
-    }
-    switch (mode)
-    {
-    case FM_FV_ICON_VIEW:
-        fm_config->big_icon_size = icon_sizes[i];
-        fm_config_emit_changed(fm_config, "big_icon_size");
-        break;
-    case FM_FV_COMPACT_VIEW:
-    case FM_FV_LIST_VIEW:
-        fm_config->small_icon_size = icon_sizes[i];
-        fm_config_emit_changed(fm_config, "small_icon_size");
-        break;
-    case FM_FV_THUMBNAIL_VIEW:
-        fm_config->thumbnail_size = icon_sizes[i];
-        fm_config_emit_changed(fm_config, "thumbnail_size");
-    }
-    pcmanfm_save_config(FALSE);
+    step_zoom(win, -1);
 }
 
 static void on_size_increment(GtkAction *act, FmMainWin *win)
 {
-    FmStandardViewMode mode;
-    guint size, i;
-
-    if (win->folder_view == NULL)
-        return;
-    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(win->folder_view));
-    switch (mode)
-    {
-    case FM_FV_ICON_VIEW:
-        size = fm_config->big_icon_size;
-        if (size > 200)
-            return;
-        break;
-    case FM_FV_COMPACT_VIEW:
-    case FM_FV_LIST_VIEW:
-        size = fm_config->small_icon_size;
-        if (size > 100)
-            return;
-        break;
-    case FM_FV_THUMBNAIL_VIEW:
-        size = fm_config->thumbnail_size;
-        if (size > 400)
-            return;
-        break;
-    default:
-        return;
-    }
-    for (i = 1; i < G_N_ELEMENTS(icon_sizes); i++)
-    {
-        if (icon_sizes[i] > size)
-            break;
-    }
-    switch (mode)
-    {
-    case FM_FV_ICON_VIEW:
-        fm_config->big_icon_size = icon_sizes[i];
-        fm_config_emit_changed(fm_config, "big_icon_size");
-        break;
-    case FM_FV_COMPACT_VIEW:
-    case FM_FV_LIST_VIEW:
-        fm_config->small_icon_size = icon_sizes[i];
-        fm_config_emit_changed(fm_config, "small_icon_size");
-        break;
-    case FM_FV_THUMBNAIL_VIEW:
-        fm_config->thumbnail_size = icon_sizes[i];
-        fm_config_emit_changed(fm_config, "thumbnail_size");
-    }
-    pcmanfm_save_config(FALSE);
+    step_zoom(win, 1);
 }
 
 static void on_size_default(GtkAction *act, FmMainWin *win)
 {
-    FmStandardViewMode mode;
-
-    if (win->folder_view == NULL)
-        return;
-    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(win->folder_view));
-    switch (mode)
-    {
-    case FM_FV_ICON_VIEW:
-        if (fm_config->big_icon_size == 48)
-            return;
-        fm_config->big_icon_size = 48;
-        fm_config_emit_changed(fm_config, "big_icon_size");
-        break;
-    case FM_FV_COMPACT_VIEW:
-    case FM_FV_LIST_VIEW:
-        if (fm_config->small_icon_size == 20)
-            return;
-        fm_config->small_icon_size = 20;
-        fm_config_emit_changed(fm_config, "small_icon_size");
-        break;
-    case FM_FV_THUMBNAIL_VIEW:
-        if (fm_config->thumbnail_size == 128)
-            return;
-        fm_config->thumbnail_size = 128;
-        fm_config_emit_changed(fm_config, "thumbnail_size");
-        break;
-    default:
-        return;
-    }
-    pcmanfm_save_config(FALSE);
+    set_zoom_level(win, 1);
 }
 
 /* This callback is only connected to folder view of current active tab page. */
@@ -2522,6 +2462,7 @@ static void on_tab_page_chdir(FmTabPage* page, FmPath* path, FmMainWin* win)
     fm_path_entry_set_path(win->location, path);
     fm_path_bar_set_path(win->path_bar, path);
     gtk_window_set_title(GTK_WINDOW(win), fm_tab_page_get_title(page));
+    update_zoom_buttons(win);
 }
 
 static void on_tab_page_got_focus(FmTabPage* page, FmMainWin* win)
@@ -2678,6 +2619,7 @@ static void on_notebook_switch_page(GtkNotebook* nb, gpointer* new_page, guint n
 
     update_sort_menu(win);
     update_view_menu(win);
+    update_zoom_buttons(win);
     update_file_menu(win, fm_tab_page_get_cwd(page));
     update_statusbar(win);
 
@@ -2944,24 +2886,12 @@ static gboolean on_button_press_event(GtkWidget* w, GdkEventButton* evt)
 
 static gboolean on_scroll_event(GtkWidget* w, GdkEventScroll* evt)
 {
-    FmMainWin* win = FM_MAIN_WIN(w);
-    GtkAction* act;
     int modifier = evt->state & gtk_accelerator_get_default_mod_mask();
 
-    /* g_debug("on_scroll_event:%d", evt->direction); */
-    if (modifier != GDK_CONTROL_MASK) ;
-    else if(evt->direction == GDK_SCROLL_UP)
-    {
-        act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/SizeBigger");
-        gtk_action_activate(act);
+    /* Ctrl+wheel used to zoom; the icon size has its own buttons now, so
+       the wheel with Ctrl held does nothing */
+    if (modifier == GDK_CONTROL_MASK)
         return TRUE;
-    }
-    else if(evt->direction == GDK_SCROLL_DOWN)
-    {
-        act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/SizeSmaller");
-        gtk_action_activate(act);
-        return TRUE;
-    }
     if(GTK_WIDGET_CLASS(fm_main_win_parent_class)->scroll_event)
         return GTK_WIDGET_CLASS(fm_main_win_parent_class)->scroll_event(w, evt);
     else

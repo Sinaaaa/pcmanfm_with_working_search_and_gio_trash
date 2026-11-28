@@ -144,6 +144,13 @@ FmFolderView *fm_tab_page_get_passive_view(FmTabPage *page);
 void fm_tab_page_set_filter_pattern(FmTabPage *page, const char *pattern);
 #endif
 
+/* icon size (zoom): the size used for the page, set for this folder (if its
+ * settings are preserved) or for all, and rebuild the view if it differs */
+guint fm_tab_page_get_zoom_size(FmTabPage *page);
+void fm_tab_page_set_zoom_size(FmTabPage *page, guint size);
+void fm_tab_page_zoom_refresh(FmTabPage *page);
+void fm_tab_page_preserve_zoom(FmTabPage *page);
+
 #if FM_CHECK_VERSION(1, 2, 0)
 #include "pcmanfm-modules.h"
 

@@ -77,7 +77,6 @@ static void fm_tab_page_finalize(GObject *object);
 static void fm_tab_page_chdir_without_history(FmTabPage* page, FmPath* path);
 static void on_folder_fs_info(FmFolder* folder, FmTabPage* page);
 static void on_folder_start_loading(FmFolder* folder, FmTabPage* page);
-static void on_icon_size_changed(FmConfig* cfg, FmTabPage* page);
 static void on_folder_finish_loading(FmFolder* folder, FmTabPage* page);
 static void on_folder_removed(FmFolder* folder, FmTabPage* page);
 static void on_folder_unmount(FmFolder* folder, FmTabPage* page);
@@ -324,14 +323,6 @@ void fm_tab_page_destroy(GtkObject *object)
     page->columns = NULL;
 #endif
     g_object_set_data(G_OBJECT(page), "fm-thumb-batch", NULL);
-    {
-        guint zoom_id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), "fm-thumb-zoom-timeout"));
-
-        if (zoom_id)
-            g_source_remove(zoom_id);
-        g_object_set_data(G_OBJECT(page), "fm-thumb-zoom-timeout", NULL);
-    }
-    g_signal_handlers_disconnect_by_func(fm_config, on_icon_size_changed, page);
     if(page->update_scroll_id)
     {
         g_source_remove(page->update_scroll_id);
@@ -759,37 +750,6 @@ static void thumb_batch_start(FmTabPage* page)
     g_debug("thumbnail batching started (%d rows)", gtk_tree_model_iter_n_children(model, NULL));
 }
 
-/* Zooming changes the icon size, after which libfm loads all thumbnails again
- * at the new size: the same burst as when a folder is opened. Config changes
- * come in one per zoom step; a short delay lets libfm apply the new size first,
- * and a batch that is already running is extended instead of restarted. */
-#define THUMB_ZOOM_KEY "fm-thumb-zoom-timeout"
-
-static gboolean thumb_batch_zoom_cb(gpointer data)
-{
-    FmTabPage* page = data;
-    ThumbBatch* tb;
-
-    g_object_set_data(G_OBJECT(page), THUMB_ZOOM_KEY, NULL);
-    if (!page->folder_view)
-        return FALSE;
-    tb = g_object_get_data(G_OBJECT(page), THUMB_BATCH_KEY);
-    if (tb && tb->model && tb->view
-        && (GtkTreeModel*)fm_folder_view_get_model(page->folder_view) == tb->model)
-        tb->start = tb->last_event = g_get_monotonic_time(); /* keep batching */
-    else
-        thumb_batch_start(page);
-    return FALSE;
-}
-
-static void on_icon_size_changed(FmConfig* cfg, FmTabPage* page)
-{
-    if (g_object_get_data(G_OBJECT(page), THUMB_ZOOM_KEY))
-        return; /* already scheduled */
-    g_object_set_data(G_OBJECT(page), THUMB_ZOOM_KEY,
-                      GUINT_TO_POINTER(g_timeout_add(40, thumb_batch_zoom_cb, page)));
-}
-
 /* After a zoom only the thumbnails of the visible rows are loaded; the others
  * are loaded when they scroll into view, i.e. later and one at a time. So while
  * the view is being scrolled, batching is kept running (or started). */
@@ -807,6 +767,241 @@ static void on_view_scrolled(GtkAdjustment* adj, FmTabPage* page)
         thumb_batch_start(page);
 }
 
+/* ---- icon size: three levels (small, medium, extra large) ----
+ *
+ * The size is kept in the global libfm config (one value per view mode) or, if
+ * the settings of the folder are preserved, in the folder's own settings
+ * ("IconSize"). Zooming live is unreliable, so a size change rebuilds the view:
+ * the config value is set while the view is created (the view reads it then),
+ * and put back afterwards without telling the other views. What size each
+ * page's view was built with is remembered in qdata.
+ */
+#define ZOOM_APPLIED_KEY "fm-zoom-applied"
+#define ZOOM_MODE_KEY "fm-zoom-mode"
+#define ZOOM_FOLDER_KEY "IconSize"
+
+static guint zoom_global_get(FmStandardViewMode mode)
+{
+    switch (mode)
+    {
+    case FM_FV_ICON_VIEW:
+        return fm_config->big_icon_size;
+    case FM_FV_COMPACT_VIEW:
+    case FM_FV_LIST_VIEW:
+        return fm_config->small_icon_size;
+    case FM_FV_THUMBNAIL_VIEW:
+        return fm_config->thumbnail_size;
+    default:
+        return 0;
+    }
+}
+
+static void zoom_global_set(FmStandardViewMode mode, guint size)
+{
+    switch (mode)
+    {
+    case FM_FV_ICON_VIEW:
+        fm_config->big_icon_size = size;
+        break;
+    case FM_FV_COMPACT_VIEW:
+    case FM_FV_LIST_VIEW:
+        fm_config->small_icon_size = size;
+        break;
+    case FM_FV_THUMBNAIL_VIEW:
+        fm_config->thumbnail_size = size;
+        break;
+    default:
+        break;
+    }
+}
+
+#if FM_CHECK_VERSION(1, 2, 0)
+static gboolean zoom_folder_get(FmPath* path, guint* size)
+{
+    FmFolderConfig* fc;
+    gint val = 0;
+    gboolean ok = FALSE;
+
+    if (!path)
+        return FALSE;
+    fc = fm_folder_config_open(path);
+    if (!fm_folder_config_is_empty(fc)
+        && fm_folder_config_get_integer(fc, ZOOM_FOLDER_KEY, &val) && val > 0)
+    {
+        *size = (guint)val;
+        ok = TRUE;
+    }
+    fm_folder_config_close(fc, NULL);
+    return ok;
+}
+
+/* only for folders that already have settings of their own */
+static gboolean zoom_folder_set(FmPath* path, guint size)
+{
+    FmFolderConfig* fc;
+    gboolean ok = FALSE;
+
+    if (!path)
+        return FALSE;
+    fc = fm_folder_config_open(path);
+    if (!fm_folder_config_is_empty(fc))
+    {
+        fm_folder_config_set_integer(fc, ZOOM_FOLDER_KEY, (gint)size);
+        ok = TRUE;
+    }
+    fm_folder_config_close(fc, NULL);
+    if (ok)
+        pcmanfm_save_config(FALSE);
+    return ok;
+}
+#endif
+
+/* the size this page should show its folder with */
+static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
+{
+#if FM_CHECK_VERSION(1, 2, 0)
+    guint size = 0;
+
+    if (page->own_config && page->folder
+        && zoom_folder_get(fm_folder_get_path(page->folder), &size))
+        return size;
+#endif
+    return zoom_global_get(mode);
+}
+
+/* Rebuild the view: switch to another mode and back, so that the view (with
+ * its icon renderer) is created anew with the wanted size. */
+static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size)
+{
+    FmStandardView* sv = FM_STANDARD_VIEW(page->folder_view);
+    FmStandardViewMode tmp = (mode == FM_FV_LIST_VIEW) ? FM_FV_COMPACT_VIEW : FM_FV_LIST_VIEW;
+    guint saved = zoom_global_get(mode);
+    FmFolderModel* model;
+#if FM_CHECK_VERSION(1, 2, 0)
+    GSList *cols, *l, *col_list = NULL;
+    FmFolderViewColumnInfo* infos;
+    guint n, i;
+
+    /* the list view's columns would be reset by the mode switch */
+    cols = fm_folder_view_get_columns(page->folder_view);
+    n = g_slist_length(cols);
+    infos = g_new(FmFolderViewColumnInfo, n + 1);
+    for (i = 0, l = cols; l; i++, l = l->next)
+    {
+        infos[i] = *(FmFolderViewColumnInfo*)l->data;
+        col_list = g_slist_append(col_list, &infos[i]);
+    }
+    g_slist_free(cols);
+#endif
+
+    g_debug("zoom: rebuilding the view, icon size %u (global value %u)", size, saved);
+    g_object_set_data(G_OBJECT(page), THUMB_BATCH_KEY, NULL);
+    zoom_global_set(mode, size);   /* read by the view while it is created */
+    fm_standard_view_set_mode(sv, tmp);
+    fm_standard_view_set_mode(sv, mode);
+    zoom_global_set(mode, saved);  /* back, and the other views are not told */
+
+#if FM_CHECK_VERSION(1, 2, 0)
+    if (n > 0)
+    {
+        g_signal_handlers_block_by_func(page->folder_view, on_folder_view_columns_changed, page);
+        fm_folder_view_set_columns(page->folder_view, col_list);
+        g_signal_handlers_unblock_by_func(page->folder_view, on_folder_view_columns_changed, page);
+    }
+    g_slist_free(col_list);
+    g_free(infos);
+#endif
+    model = fm_folder_view_get_model(page->folder_view);
+    if (model)
+        fm_folder_model_set_icon_size(model, size);
+    g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(size));
+    g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)mode + 1));
+    thumb_batch_start(page);
+}
+
+/* Make the view show its folder with the size it should have. Cheap if it
+ * already does; called when a folder was loaded, the view mode was changed and
+ * after a size or per-folder settings change. */
+void fm_tab_page_zoom_refresh(FmTabPage* page)
+{
+    FmStandardViewMode mode;
+    guint desired, applied;
+    gpointer stored_mode;
+
+    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
+        return;
+    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
+    if (zoom_global_get(mode) == 0)
+        return;
+    stored_mode = g_object_get_data(G_OBJECT(page), ZOOM_MODE_KEY);
+    if (!stored_mode || GPOINTER_TO_INT(stored_mode) - 1 != (gint)mode)
+        applied = zoom_global_get(mode); /* first time, or the mode was changed: built with the global size */
+    else
+        applied = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), ZOOM_APPLIED_KEY));
+    g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(applied));
+    g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)mode + 1));
+
+    desired = zoom_desired(page, mode);
+    g_debug("zoom: view built with %u, wanted %u", applied, desired);
+    if (desired != 0 && desired != applied)
+        zoom_regenerate(page, mode, desired);
+}
+
+/* the size the page shows (or is about to show) its folder with */
+guint fm_tab_page_get_zoom_size(FmTabPage* page)
+{
+    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
+        return 0;
+    return zoom_desired(page, fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view)));
+}
+
+/* set the size for this folder if its settings are preserved, else for all */
+void fm_tab_page_set_zoom_size(FmTabPage* page, guint size)
+{
+    FmStandardViewMode mode;
+
+    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
+        return;
+    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
+#if FM_CHECK_VERSION(1, 2, 0)
+    if (page->own_config && zoom_folder_set(fm_tab_page_get_cwd(page), size))
+        ;
+    else
+#endif
+    {
+        zoom_global_set(mode, size);
+        pcmanfm_save_config(FALSE);
+    }
+    fm_tab_page_zoom_refresh(page);
+}
+
+/* the settings of this folder were just preserved: keep the size in use, too */
+void fm_tab_page_preserve_zoom(FmTabPage* page)
+{
+#if FM_CHECK_VERSION(1, 2, 0)
+    guint size = fm_tab_page_get_zoom_size(page);
+
+    if (size > 0)
+        zoom_folder_set(fm_tab_page_get_cwd(page), size);
+#endif
+}
+
+/* new model: create it with the wanted size, too */
+static void zoom_set_model(FmTabPage* page, FmFolderView* fv, FmFolderModel* model)
+{
+    FmStandardViewMode mode = FM_STANDARD_VIEW(fv) ? fm_standard_view_get_mode(FM_STANDARD_VIEW(fv)) : FM_FV_LIST_VIEW;
+    guint desired = zoom_desired(page, mode), saved = zoom_global_get(mode);
+    gboolean changed = desired != 0 && desired != saved;
+
+    if (changed)
+        zoom_global_set(mode, desired);
+    fm_folder_view_set_model(fv, model);
+    if (changed)
+        zoom_global_set(mode, saved);
+    if (desired != 0)
+        fm_folder_model_set_icon_size(model, desired);
+}
+
 static gboolean update_scroll(gpointer data)
 {
     FmTabPage* page = data;
@@ -817,6 +1012,7 @@ static gboolean update_scroll(gpointer data)
 
     if (g_source_is_destroyed(g_main_current_source()))
         return FALSE;
+    fm_tab_page_zoom_refresh(page);
     thumb_batch_start(page);
     scroll = GTK_SCROLLED_WINDOW(page->folder_view);
 #if !FM_CHECK_VERSION(1, 0, 2)
@@ -855,7 +1051,7 @@ static void on_folder_finish_loading(FmFolder* folder, FmTabPage* page)
     {
         /* create a model for the folder and set it to the view */
         FmFolderModel* model = fm_folder_model_new(folder, page->show_hidden);
-        fm_folder_view_set_model(fv, model);
+        zoom_set_model(page, fv, model);
 #if FM_CHECK_VERSION(1, 0, 2)
         if (page->filter_pattern)
         {
@@ -1253,11 +1449,8 @@ static void fm_tab_page_init(FmTabPage *page)
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
     focus_chain = g_list_prepend(focus_chain, page->views);
 
-    /* batch thumbnail updates also after zooming, see thumb_batch_start() */
-    g_signal_connect(fm_config, "changed::big_icon_size", G_CALLBACK(on_icon_size_changed), page);
-    g_signal_connect(fm_config, "changed::small_icon_size", G_CALLBACK(on_icon_size_changed), page);
-    g_signal_connect(fm_config, "changed::thumbnail_size", G_CALLBACK(on_icon_size_changed), page);
-    /* ... and while scrolling, when thumbnails of newly visible rows are loaded */
+    /* batch thumbnail updates also while scrolling, when thumbnails of newly
+       visible rows are loaded, see thumb_batch_start() */
     g_signal_connect_object(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(folder_view)),
                             "value-changed", G_CALLBACK(on_view_scrolled), page, 0);
 
