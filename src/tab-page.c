@@ -90,6 +90,14 @@ static void  on_folder_view_columns_changed(FmFolderView *fv, FmTabPage *page);
 static gboolean on_folder_view_focus_in(GtkWidget *widget, GdkEvent *event, FmTabPage *page);
 static char* format_status_text(FmTabPage* page);
 
+/* forward decls for the drop-rebuild hook (defined further down, near the zoom code) */
+static guint zoom_global_get(FmStandardViewMode mode);
+static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode);
+static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size);
+static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
+static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
+static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
+
 #if GTK_CHECK_VERSION(3, 0, 0)
 static void fm_tab_page_destroy(GtkWidget *page);
 #else
@@ -171,6 +179,113 @@ static void fm_tab_page_class_init(FmTabPageClass *klass)
     popup_qdata = g_quark_from_static_string("tab-page::popup-filelist");
 }
 
+/* ---- refresh view after drag-and-drop ----
+ *
+ * On Wayland a drag-and-drop can leave the source view visually glitched
+ * (stale drag highlight, misplaced rows, half-scrolled) even after drag-end.
+ * Rebuild the view exactly the way a zoom change does, but keep the current
+ * icon size. The rebuild is delayed so the drop is fully processed first.
+ */
+
+#define DROP_REBUILD_KEY   "fm-drop-rebuild-id"
+#define DRAG_END_ATTACHED  "fm-drag-end-attached"
+
+static gboolean drop_rebuild_idle(gpointer data)
+{
+    FmTabPage* page = data;
+    FmStandardViewMode mode;
+
+    g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, NULL); /* un-debounce */
+    if (g_source_is_destroyed(g_main_current_source()))
+        return FALSE;
+    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
+        return FALSE;
+    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
+    if (zoom_global_get(mode) == 0)
+        return FALSE; /* mode has no zoom level - nothing to rebuild with */
+    g_debug("drop rebuild: refreshing view (mode %d, size %u)",
+            (int)mode, zoom_desired(page, mode));
+    /* same rebuild as a zoom change, but with the current size */
+    zoom_regenerate(page, mode, zoom_desired(page, mode));
+    return FALSE;
+}
+
+static void schedule_drop_rebuild(FmTabPage* page)
+{
+    if (g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY))
+        return; /* already scheduled */
+    guint id = g_timeout_add(150, drop_rebuild_idle, page);
+    g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, GUINT_TO_POINTER(id));
+}
+
+static gboolean widget_in_views(GtkWidget* w, FmTabPage* page)
+{
+    while (w)
+    {
+        if (w == GTK_WIDGET(page->views))
+            return TRUE;
+        w = gtk_widget_get_parent(w);
+    }
+    return FALSE;
+}
+
+static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* page)
+{
+    /* Guard against views moved between pages in dual-pane mode. */
+    if (!page->views || !widget_in_views(widget, page))
+        return;
+    /* Optional: skip drags that ended without a drop.
+       The user asked to rebuild on drops outside pcmanfm too, so leave this
+       commented out unless cancelled drags turn out to be too noisy:
+    if (gdk_drag_context_get_selected_action(ctx) == 0)
+        return;
+    */
+    schedule_drop_rebuild(page);
+}
+
+static void _attach_drag_end(GtkWidget* w, FmTabPage* page)
+{
+    if (g_object_get_data(G_OBJECT(w), DRAG_END_ATTACHED))
+        return;
+    g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, GINT_TO_POINTER(1));
+    g_signal_connect(w, "drag-end", G_CALLBACK(on_view_drag_end), page);
+    if (GTK_IS_CONTAINER(w))
+    {
+        GList *children = gtk_container_get_children(GTK_CONTAINER(w)), *l;
+        for (l = children; l; l = l->next)
+            _attach_drag_end(l->data, page);
+        g_list_free(children);
+        g_signal_connect(w, "add", G_CALLBACK(on_drag_end_child_added), page);
+        g_signal_connect(w, "remove", G_CALLBACK(on_drag_end_child_removed), page);
+    }
+}
+
+static void _detach_drag_end(GtkWidget* w, FmTabPage* page)
+{
+    if (!g_object_get_data(G_OBJECT(w), DRAG_END_ATTACHED))
+        return;
+    g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, NULL);
+    g_signal_handlers_disconnect_by_func(w, on_view_drag_end, page);
+    g_signal_handlers_disconnect_by_func(w, on_drag_end_child_added, page);
+    g_signal_handlers_disconnect_by_func(w, on_drag_end_child_removed, page);
+    if (GTK_IS_CONTAINER(w))
+    {
+        GList *children = gtk_container_get_children(GTK_CONTAINER(w)), *l;
+        for (l = children; l; l = l->next)
+            _detach_drag_end(l->data, page);
+        g_list_free(children);
+    }
+}
+
+static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page)
+{
+    _attach_drag_end(child, page);
+}
+
+static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page)
+{
+    _detach_drag_end(child, page);
+}
 
 static void fm_tab_page_finalize(GObject *object)
 {
@@ -336,6 +451,17 @@ void fm_tab_page_destroy(GtkObject *object)
         g_object_unref(page->dd);
         page->dd = NULL;
     }
+    
+    {
+        gpointer id = g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY);
+        if (id)
+        {
+            g_source_remove(GPOINTER_TO_UINT(id));
+            g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, NULL);
+        }
+    }
+    if (page->views)
+        _detach_drag_end(GTK_WIDGET(page->views), page);    
 
 #if GTK_CHECK_VERSION(3, 0, 0)
     if(GTK_WIDGET_CLASS(fm_tab_page_parent_class)->destroy)
@@ -1473,6 +1599,8 @@ static void fm_tab_page_init(FmTabPage *page)
     page->views = GTK_BOX(gtk_hbox_new(TRUE, 4));
     gtk_box_pack_start(page->views, GTK_WIDGET(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
+    /* rebuild the view after a drag-and-drop ends; see schedule_drop_rebuild() */
+    _attach_drag_end(GTK_WIDGET(page->views), page);    
     focus_chain = g_list_prepend(focus_chain, page->views);
 
     /* batch thumbnail updates also while scrolling, when thumbnails of newly
