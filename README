@@ -3,4 +3,5 @@ pacman -S libfm-gtk3 libfm intltool
 ./configure --prefix=/usr/local --with-gtk=3
 make -j"$(nproc)"
 
-
+(Reguar search: ctrl+j "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisk are especially taken into consideration.
+ ctrl+f is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.)  
