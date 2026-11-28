@@ -750,6 +750,31 @@ static void thumb_batch_start(FmTabPage* page)
     g_debug("thumbnail batching started (%d rows)", gtk_tree_model_iter_n_children(model, NULL));
 }
 
+/* ---- a scrollbar that is always there ----
+ *
+ * With the usual "show the scrollbar when needed" the vertical scrollbar of the
+ * folder view can be missing in a narrow window although the folder is longer
+ * than the view. So the vertical scrollbar is always shown, and as classic
+ * scrollbar (not the overlay kind that hides until it is hovered). libfm sets
+ * the policy again whenever the view mode changes, so that is watched, too. */
+static void keep_scrollbar_visible(GtkScrolledWindow* sw)
+{
+    GtkPolicyType h, v;
+
+    gtk_scrolled_window_get_policy(sw, &h, &v);
+    if (v != GTK_POLICY_ALWAYS)
+        gtk_scrolled_window_set_policy(sw, h, GTK_POLICY_ALWAYS);
+#if GTK_CHECK_VERSION(3, 16, 0)
+    if (gtk_scrolled_window_get_overlay_scrolling(sw))
+        gtk_scrolled_window_set_overlay_scrolling(sw, FALSE);
+#endif
+}
+
+static void on_view_policy_changed(GObject* sw, GParamSpec* pspec, gpointer user_data)
+{
+    keep_scrollbar_visible(GTK_SCROLLED_WINDOW(sw));
+}
+
 /* After a zoom only the thumbnails of the visible rows are loaded; the others
  * are loaded when they scroll into view, i.e. later and one at a time. So while
  * the view is being scrolled, batching is kept running (or started). */
@@ -779,6 +804,7 @@ static void on_view_scrolled(GtkAdjustment* adj, FmTabPage* page)
 #define ZOOM_APPLIED_KEY "fm-zoom-applied"
 #define ZOOM_MODE_KEY "fm-zoom-mode"
 #define ZOOM_FOLDER_KEY "IconSize"
+
 
 static guint zoom_global_get(FmStandardViewMode mode)
 {
@@ -1453,6 +1479,9 @@ static void fm_tab_page_init(FmTabPage *page)
        visible rows are loaded, see thumb_batch_start() */
     g_signal_connect_object(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(folder_view)),
                             "value-changed", G_CALLBACK(on_view_scrolled), page, 0);
+    /* keep the vertical scrollbar visible */
+    keep_scrollbar_visible(GTK_SCROLLED_WINDOW(folder_view));
+    g_signal_connect(folder_view, "notify::vscrollbar-policy", G_CALLBACK(on_view_policy_changed), NULL);
 
 #if GTK_CHECK_VERSION(3, 0, 0)
     {

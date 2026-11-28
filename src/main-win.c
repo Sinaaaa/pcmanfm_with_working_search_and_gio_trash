@@ -983,20 +983,21 @@ static void fm_main_win_init(FmMainWin *win)
 
     /* icon size buttons S / M / XL between the location bar and the Go button */
     {
-        static const char* const labels[] = { "S", "M", "XL" };
-        GtkToolItem** buttons = g_new0(GtkToolItem*, 3);
+        static const char* const labels[] = { "S", "M", "XL", "XXL" };
+        GtkToolItem** buttons = g_new0(GtkToolItem*, 4);
         GSList* group = NULL;
         guint i;
 
-        buttons[0] = buttons[1] = buttons[2] = NULL;
-        for (i = 0; i < 3; i++)
+        for (i = 0; i < 4; i++)
         {
             GtkToolItem* btn = gtk_radio_tool_button_new(group);
 
             group = gtk_radio_tool_button_get_group(GTK_RADIO_TOOL_BUTTON(btn));
             gtk_tool_button_set_icon_widget(GTK_TOOL_BUTTON(btn), gtk_label_new(labels[i]));
             gtk_tool_item_set_tooltip_text(btn, i == 0 ? _("Small icons") :
-                                                i == 1 ? _("Medium icons") : _("Extra large icons"));
+                                                i == 1 ? _("Medium icons") :
+                                                i == 2 ? _("Extra large icons") :
+                                                         _("Huge icons"));
             g_object_set_data(G_OBJECT(btn), "fm-zoom-level", GUINT_TO_POINTER(i));
             g_signal_connect(btn, "clicked", G_CALLBACK(on_zoom_button_clicked), win);
             gtk_toolbar_insert(win->toolbar, btn, gtk_toolbar_get_n_items(win->toolbar) - 1);
@@ -2326,16 +2327,18 @@ static void bounce_action(GtkAction* act, FmMainWin* win)
     gtk_window_set_focus(window, current_focus);
 }
 
-/* Icon size: three levels only. Changing the size rebuilds the view, see
+/* Icon size: four levels only. Changing the size rebuilds the view, see
  * fm_tab_page_set_zoom_size(); with preserved folder settings it is stored for
  * the folder only. */
-static const guint zoom_sizes[3] = { 24, 64, 128 };
+static const guint zoom_sizes[4] = { 24, 64, 128, 192 };
 
 static guint zoom_level_for_size(guint size)
 {
     if (size < 44)
         return 0;
-    return size < 96 ? 1 : 2;
+    if (size < 96)
+        return 1;
+    return size < 160 ? 2 : 3;
 }
 
 static void update_zoom_buttons(FmMainWin* win)
@@ -2355,7 +2358,7 @@ static void update_zoom_buttons(FmMainWin* win)
 
 static void set_zoom_level(FmMainWin* win, guint level)
 {
-    if (level > 2 || !win->current_page)
+    if (level > 3 || !win->current_page)
         return;
     fm_tab_page_set_zoom_size(win->current_page, zoom_sizes[level]);
     update_zoom_buttons(win);
@@ -2377,7 +2380,7 @@ static void step_zoom(FmMainWin* win, int delta)
     level = zoom_level_for_size(fm_tab_page_get_zoom_size(win->current_page));
     if (delta < 0 && level > 0)
         set_zoom_level(win, level - 1);
-    else if (delta > 0 && level < 2)
+    else if (delta > 0 && level < 3)
         set_zoom_level(win, level + 1);
 }
 
