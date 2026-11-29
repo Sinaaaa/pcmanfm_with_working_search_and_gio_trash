@@ -734,6 +734,37 @@ static void _do_settings_hack(void)
                      G_CALLBACK(on_change_tab_on_drop_changed), NULL);
 }
 
+/* ---- minimum window width ----
+ *
+ * The menu bar, the toolbar and the status bar each ask for a minimum width of
+ * their own (the menu bar alone about 350px), and the window cannot be made
+ * narrower than the widest of them. In a narrower tile (tiling compositors)
+ * the window is then simply wider than what is shown and its right edge,
+ * with the scrollbar of the file view, is cut off. So these bars are wrapped
+ * in a clip that asks for no width: when it is too narrow, the bar is cut off
+ * at its right end and nothing else is affected. */
+static void on_clip_hadj_changed(GtkAdjustment *adj, gpointer user_data)
+{
+    if (gtk_adjustment_get_value(adj) != 0.0) /* never scroll the bar away */
+        gtk_adjustment_set_value(adj, 0.0);
+}
+
+static GtkWidget *clip_wrap(GtkWidget *w)
+{
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
+                                   GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(sw), GTK_SHADOW_NONE);
+    gtk_container_add(GTK_CONTAINER(sw), w);
+    g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(sw)),
+                     "value-changed", G_CALLBACK(on_clip_hadj_changed), NULL);
+    /* the bar can be hidden by settings, then the clip must go, too */
+    g_object_bind_property(w, "visible", sw, "visible", G_BINDING_SYNC_CREATE);
+    gtk_widget_show(sw);
+    return sw;
+}
+
 static void fm_main_win_init(FmMainWin *win)
 {
     GtkBox *vbox;
@@ -951,8 +982,8 @@ static void fm_main_win_init(FmMainWin *win)
     if (atk_obj)
         atk_object_set_name(atk_obj, _("History"));
 
-    gtk_box_pack_start( vbox, menubar, FALSE, TRUE, 0 );
-    gtk_box_pack_start( vbox, GTK_WIDGET(win->toolbar), FALSE, TRUE, 0 );
+    gtk_box_pack_start( vbox, clip_wrap(menubar), FALSE, TRUE, 0 );
+    gtk_box_pack_start( vbox, clip_wrap(GTK_WIDGET(win->toolbar)), FALSE, TRUE, 0 );
 
     /* load bookmarks menu */
     load_bookmarks(win, ui);
@@ -1040,7 +1071,7 @@ static void fm_main_win_init(FmMainWin *win)
     gtk_box_pack_start(GTK_BOX(win->statusbar), GTK_WIDGET(win->vol_status), FALSE, TRUE, 0);
     gtk_container_add(GTK_CONTAINER(win->vol_status), gtk_label_new(NULL));
 
-    gtk_box_pack_start( vbox, GTK_WIDGET(win->statusbar), FALSE, TRUE, 0 );
+    gtk_box_pack_start( vbox, clip_wrap(GTK_WIDGET(win->statusbar)), FALSE, TRUE, 0 );
     win->statusbar_ctx = gtk_statusbar_get_context_id(win->statusbar, "status");
     win->statusbar_ctx2 = gtk_statusbar_get_context_id(win->statusbar, "status2");
     g_signal_connect(app_config, "changed::statusbar",

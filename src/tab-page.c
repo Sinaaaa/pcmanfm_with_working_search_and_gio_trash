@@ -184,6 +184,78 @@ static void fm_tab_page_class_init(FmTabPageClass *klass)
     fm_undo_init(); /* watch libfm's move and trash jobs for undo */
 }
 
+/* ---- a scrollbar that is always there ----
+ *
+ * The vertical scrollbar of the folder view does not live inside the view any
+ * more. Every folder view sits in a "pane": a box with the view on the left
+ * and a plain GtkScrollbar of its own on the right, driven by the view's
+ * vertical adjustment. The view's own vertical scrollbar is switched off
+ * (GTK_POLICY_EXTERNAL: no scrollbar, but the view still scrolls with wheel,
+ * keys and the adjustment). So whatever the view does - narrow window, wide
+ * columns, view mode changes, overlay scrolling - the scrollbar stays put.
+ * libfm sets the policy again whenever the view mode changes, so it is
+ * watched. Anything that moves a view between containers has to move its
+ * pane, see view_unit().
+ */
+#define VIEW_PANE_KEY "fm-view-pane"   /* set on the pane: its folder view */
+
+/* vertical: no scrollbar of the view's own (the pane has one). Horizontal:
+ * never "NEVER", because then the view demands the width of its widest
+ * content as its minimum and pushes the scrollbar out of a narrow window; with
+ * the view's minimum width near zero the view is what gets narrower. */
+static void on_view_policy_changed(GObject* sw, GParamSpec* pspec, gpointer user_data)
+{
+    GtkPolicyType h, v;
+
+    gtk_scrolled_window_get_policy(GTK_SCROLLED_WINDOW(sw), &h, &v);
+    if (v != GTK_POLICY_EXTERNAL || h == GTK_POLICY_NEVER)
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
+                                       h == GTK_POLICY_NEVER ? GTK_POLICY_AUTOMATIC : h,
+                                       GTK_POLICY_EXTERNAL);
+}
+
+/* Put @fv into a new pane with a scrollbar next to it; returns the pane. */
+static GtkWidget* view_pane_new(FmFolderView* fv)
+{
+    GtkScrolledWindow* sw = GTK_SCROLLED_WINDOW(fv);
+    GtkWidget *pane, *bar;
+    GtkPolicyType h, v;
+
+    gtk_scrolled_window_get_policy(sw, &h, &v);
+    gtk_scrolled_window_set_policy(sw, h == GTK_POLICY_NEVER ? GTK_POLICY_AUTOMATIC : h,
+                                   GTK_POLICY_EXTERNAL);
+    g_signal_connect(sw, "notify::vscrollbar-policy", G_CALLBACK(on_view_policy_changed), NULL);
+    g_signal_connect(sw, "notify::hscrollbar-policy", G_CALLBACK(on_view_policy_changed), NULL);
+
+    bar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL,
+                            gtk_scrolled_window_get_vadjustment(sw));
+    pane = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_pack_start(GTK_BOX(pane), GTK_WIDGET(fv), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(pane), bar, FALSE, FALSE, 0);
+    g_object_set_data(G_OBJECT(pane), VIEW_PANE_KEY, fv);
+    gtk_widget_show(bar);
+    gtk_widget_show(pane);
+    return pane;
+}
+
+/* The widget to put into / take out of a container for @view: its pane. */
+static GtkWidget* view_unit(GtkWidget* view)
+{
+    GtkWidget* p = gtk_widget_get_parent(view);
+
+    if (p && g_object_get_data(G_OBJECT(p), VIEW_PANE_KEY) == (gpointer)view)
+        return p;
+    return view;
+}
+
+/* The folder view for a child of page->views (the opposite of view_unit()). */
+static GtkWidget* view_of_unit(GtkWidget* unit)
+{
+    GtkWidget* v = g_object_get_data(G_OBJECT(unit), VIEW_PANE_KEY);
+
+    return v ? v : unit;
+}
+
 /* ---- refresh view after drag-and-drop ----
  *
  * On Wayland a drag-and-drop can leave the source view visually glitched
@@ -593,7 +665,7 @@ void fm_tab_page_destroy(GtkObject *object)
     {
         /* tab page may be inactive now and there is a chance it does not contain
            own view therefore we have to destroy own folder view widget manually */
-        GtkWidget *fv = GTK_WIDGET(page->folder_view);
+        GtkWidget *fv = view_unit(GTK_WIDGET(page->folder_view));
         GtkWidget *parent = gtk_widget_get_parent(fv);
         GList *panes, *l;
 
@@ -1060,31 +1132,6 @@ static void thumb_batch_start(FmTabPage* page)
     tb->tick_id = g_timeout_add(THUMB_BATCH_TICK_MS, thumb_batch_tick, tb);
     g_object_set_data_full(G_OBJECT(p), THUMB_BATCH_KEY, tb, thumb_batch_free);
     g_debug("thumbnail batching started (%d rows)", gtk_tree_model_iter_n_children(model, NULL));
-}
-
-/* ---- a scrollbar that is always there ----
- *
- * With the usual "show the scrollbar when needed" the vertical scrollbar of the
- * folder view can be missing in a narrow window although the folder is longer
- * than the view. So the vertical scrollbar is always shown, and as classic
- * scrollbar (not the overlay kind that hides until it is hovered). libfm sets
- * the policy again whenever the view mode changes, so that is watched, too. */
-static void keep_scrollbar_visible(GtkScrolledWindow* sw)
-{
-    GtkPolicyType h, v;
-
-    gtk_scrolled_window_get_policy(sw, &h, &v);
-    if (v != GTK_POLICY_ALWAYS)
-        gtk_scrolled_window_set_policy(sw, h, GTK_POLICY_ALWAYS);
-#if GTK_CHECK_VERSION(3, 16, 0)
-    if (gtk_scrolled_window_get_overlay_scrolling(sw))
-        gtk_scrolled_window_set_overlay_scrolling(sw, FALSE);
-#endif
-}
-
-static void on_view_policy_changed(GObject* sw, GParamSpec* pspec, gpointer user_data)
-{
-    keep_scrollbar_visible(GTK_SCROLLED_WINDOW(sw));
 }
 
 /* After a zoom only the thumbnails of the visible rows are loaded; the others
@@ -1810,7 +1857,7 @@ static void fm_tab_page_init(FmTabPage *page)
     fm_folder_view_set_selection_mode(folder_view, GTK_SELECTION_MULTIPLE);
     page->nav_history = fm_nav_history_new();
     page->views = GTK_BOX(gtk_hbox_new(TRUE, 4));
-    gtk_box_pack_start(page->views, GTK_WIDGET(folder_view), TRUE, TRUE, 0);
+    gtk_box_pack_start(page->views, view_pane_new(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
     /* rebuild the view after a drag-and-drop ends; see schedule_drop_rebuild() */
     _attach_drag_end(GTK_WIDGET(page->views), page);    
@@ -1820,9 +1867,6 @@ static void fm_tab_page_init(FmTabPage *page)
        visible rows are loaded, see thumb_batch_start() */
     g_signal_connect_object(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(folder_view)),
                             "value-changed", G_CALLBACK(on_view_scrolled), page, 0);
-    /* keep the vertical scrollbar visible */
-    keep_scrollbar_visible(GTK_SCROLLED_WINDOW(folder_view));
-    g_signal_connect(folder_view, "notify::vscrollbar-policy", G_CALLBACK(on_view_policy_changed), NULL);
 
 #if GTK_CHECK_VERSION(3, 0, 0)
     {
@@ -2192,19 +2236,21 @@ gboolean fm_tab_page_take_view_back(FmTabPage *page)
 {
     GList *panes, *l;
     GtkWidget *folder_view = GTK_WIDGET(page->folder_view);
+    GtkWidget *unit = view_unit(folder_view); /* the view with its scrollbar */
 
     gtk_widget_set_state(folder_view, GTK_STATE_NORMAL);
     panes = gtk_container_get_children(GTK_CONTAINER(page->views));
     for (l = panes; l; l = l->next)
-        if ((GtkWidget*)l->data == folder_view)
+        if ((GtkWidget*)l->data == unit)
             break;
     g_list_free(panes);
     if (l)
         return FALSE;
-    /* we already keep the reference, no need to do it again */
-    gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(folder_view)),
-                         folder_view);
-    gtk_box_pack_start(page->views, folder_view, TRUE, TRUE, 0);
+    /* the view is kept alive by us, the pane around it is not */
+    g_object_ref(unit);
+    gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(unit)), unit);
+    gtk_box_pack_start(page->views, unit, TRUE, TRUE, 0);
+    g_object_unref(unit);
     return TRUE;
 }
 
@@ -2230,7 +2276,7 @@ gboolean fm_tab_page_take_view_back(FmTabPage *page)
 gboolean fm_tab_page_set_passive_view(FmTabPage *page, FmFolderView *view,
                                       gboolean on_right)
 {
-    GtkWidget *pane;
+    GtkWidget *pane, *unit;
 
     g_return_val_if_fail(page != NULL && view != NULL, FALSE);
     if (!fm_tab_page_take_view_back(page))
@@ -2238,23 +2284,25 @@ gboolean fm_tab_page_set_passive_view(FmTabPage *page, FmFolderView *view,
 #if !FM_CHECK_VERSION(1, 2, 0)
         /* workaround on ExoIconView bug - it doesn't follow state change
            so we re-add the folder view into our container to force change */
-        GtkWidget *fv = GTK_WIDGET(page->folder_view);
+        GtkWidget *fv = view_unit(GTK_WIDGET(page->folder_view));
 
-        /* we already keep the reference, no need to do it again */
+        g_object_ref(fv);
         gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(fv)), fv);
         gtk_box_pack_start(page->views, fv, TRUE, TRUE, 0);
+        g_object_unref(fv);
 #endif
     }
     pane = GTK_WIDGET(view);
+    unit = view_unit(pane); /* the view together with its scrollbar */
     gtk_widget_set_state(pane, GTK_STATE_ACTIVE);
-    g_object_ref(view);
+    g_object_ref(unit);
     /* gtk_widget_reparent() is buggy so we do it manually */
-    if (gtk_widget_get_parent(pane))
-        gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(pane)), pane);
-    gtk_box_pack_start(page->views, pane, TRUE, TRUE, 0);
-    g_object_unref(view);
+    if (gtk_widget_get_parent(unit))
+        gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(unit)), unit);
+    gtk_box_pack_start(page->views, unit, TRUE, TRUE, 0);
+    g_object_unref(unit);
     if (!on_right)
-        gtk_box_reorder_child(page->views, pane, 0);
+        gtk_box_reorder_child(page->views, unit, 0);
     return TRUE;
 }
 
@@ -2274,9 +2322,9 @@ FmFolderView *fm_tab_page_get_passive_view(FmTabPage *page)
 
     panes = gtk_container_get_children(GTK_CONTAINER(page->views));
     for (l = panes; l; l = l->next)
-        if ((FmFolderView*)l->data != page->folder_view)
+        if ((FmFolderView*)view_of_unit(l->data) != page->folder_view)
             break;
-    view = l ? l->data : NULL;
+    view = l ? (FmFolderView*)view_of_unit(l->data) : NULL;
     g_list_free(panes);
     return view;
 }
