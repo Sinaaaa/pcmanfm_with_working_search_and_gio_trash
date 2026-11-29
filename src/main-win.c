@@ -1002,7 +1002,7 @@ static void fm_main_win_init(FmMainWin *win)
                                                          _("Huge icons"));
             g_object_set_data(G_OBJECT(btn), "fm-zoom-level", GUINT_TO_POINTER(i));
             g_signal_connect(btn, "clicked", G_CALLBACK(on_zoom_button_clicked), win);
-            gtk_toolbar_insert(win->toolbar, btn, gtk_toolbar_get_n_items(win->toolbar) - 1);
+            gtk_toolbar_insert(win->toolbar, btn, -1);
             gtk_widget_show_all(GTK_WIDGET(btn));
             buttons[i] = btn;
         }
