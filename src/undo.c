@@ -24,10 +24,10 @@
 #include <glib/gi18n.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <stdlib.h>  /* realpath */
 
 #define UNDO_MAX        10 /* how many operations are remembered */
 #define UNDO_BAD_KEY    "fm-undo-bad"
-#define TRASH_FULL_SCAN 20 /* from this many items on the trash info is read in one go */
 
 typedef enum
 {
@@ -44,6 +44,26 @@ typedef struct
     GPtrArray* info; /* char*: the .trashinfo files (trashed items only) */
     char* problem;   /* if set, this can't be undone, and that is why */
 } UndoEntry;
+
+/* Resolve symlinks in the parent directory: the item itself is gone
+ * (it's in the trash), so only the parent can be canonicalized. */
+static char* trash_resolve_path(const char* path)
+{
+    char* parent = g_path_get_dirname(path);
+    char* base = g_path_get_basename(path);
+    char* real_parent = realpath(parent, NULL);
+    char* result = NULL;
+
+    if (real_parent)
+    {
+        result = g_build_filename(real_parent, base, NULL);
+        free(real_parent);
+    }
+    g_free(parent);
+    g_free(base);
+    return result;
+}
+
 
 static GQueue history = G_QUEUE_INIT; /* newest first */
 
@@ -106,162 +126,116 @@ static void show_info(GtkWindow* parent, const char* text)
     gtk_widget_destroy(dlg);
 }
 
-/* ---- finding trashed items again (the home trash can only) ---- */
 
 typedef struct
 {
-    char* name; /* name of the item in Trash/files, also of its .trashinfo */
-    char* date;
+    GFile* file; /* the item in the trash: a trash:/// URI */
+    char* date;  /* trash::deletion-date, for picking the newest duplicate */
 } TrashItem;
 
 static void trash_item_free(gpointer p)
 {
     TrashItem* t = p;
 
-    g_free(t->name);
+    if (t->file)
+        g_object_unref(t->file);
     g_free(t->date);
     g_free(t);
 }
 
-/* reads "Path" and "DeletionDate" of one .trashinfo file; free results with g_free */
-static gboolean read_trashinfo(const char* info_file, char** path, char** date)
+static void trash_remember_newest(GHashTable* newest, const char* orig_path,
+                                  GFile* file, const char* date)
 {
-    GKeyFile* kf = g_key_file_new();
-    char* raw = NULL;
-
-    *path = *date = NULL;
-    if (g_key_file_load_from_file(kf, info_file, G_KEY_FILE_NONE, NULL))
-    {
-        raw = g_key_file_get_string(kf, "Trash Info", "Path", NULL);
-        *date = g_key_file_get_string(kf, "Trash Info", "DeletionDate", NULL);
-    }
-    g_key_file_free(kf);
-    if (raw)
-    {
-        *path = g_uri_unescape_string(raw, NULL);
-        g_free(raw);
-    }
-    return *path != NULL;
-}
-
-static void trash_remember_newest(GHashTable* newest, const char* path, const char* name, const char* date)
-{
-    TrashItem* old = g_hash_table_lookup(newest, path);
+    TrashItem* old = g_hash_table_lookup(newest, orig_path);
 
     if (!old || strcmp(date ? date : "", old->date ? old->date : "") > 0)
     {
         TrashItem* t = g_new0(TrashItem, 1);
 
-        t->name = g_strdup(name);
+        t->file = g_object_ref(file);
         t->date = g_strdup(date);
-        g_hash_table_replace(newest, g_strdup(path), t);
+        g_hash_table_replace(newest, g_strdup(orig_path), t);
     }
 }
 
-/* Finds, for every file in @gfiles, the item that was trashed last from that place:
- * appends the file in the trash can to @to and the .trashinfo path to @info.
- * Returns FALSE if one of them could not be found (home trash can only). */
+/* For every GFile* in @gfiles, finds the newest item in the trash whose
+ * trash::orig-path equals that file's path (after resolving symlinks), and
+ * appends the trashed GFile* (a trash:/// URI) to @to.  Returns FALSE if any
+ * was not found.
+ *
+ * Enumerating trash:/// instead of ~/.local/share/Trash covers every trash
+ * location GVfs knows about, including per-mount ones like an external
+ * drive's .Trash-<uid>.  @info is not filled in: the GVfs trash backend
+ * removes the .trashinfo itself when the item is moved out. */
 static gboolean trash_find_all(GList* gfiles, GPtrArray* to, GPtrArray* info)
 {
-    char* trash = g_build_filename(g_get_user_data_dir(), "Trash", NULL);
-    char* info_dir = g_build_filename(trash, "info", NULL);
-    char* files_dir = g_build_filename(trash, "files", NULL);
+    GFile* trash_root = g_file_new_for_uri("trash:///");
+    GFileEnumerator* e;
+    GFileInfo* ginfo;
     GHashTable* newest = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, trash_item_free);
-    guint n = g_list_length(gfiles);
+    GHashTable* wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     gboolean all = TRUE;
     GList* l;
 
-    if (n >= TRASH_FULL_SCAN)
+    for (l = gfiles; l; l = l->next)
     {
-        /* many items: read every info file once */
-        GDir* dir = g_dir_open(info_dir, 0, NULL);
-        const char* name;
+        char* op = g_file_get_path(G_FILE(l->data));
+        char* rp = op ? trash_resolve_path(op) : NULL;
 
-        while (dir && (name = g_dir_read_name(dir)))
+        if (rp)
+            g_hash_table_add(wanted, rp);
+        else if (op)
+            g_hash_table_add(wanted, op);
+        g_free(op);
+    }
+
+    e = g_file_enumerate_children(trash_root,
+                                  G_FILE_ATTRIBUTE_STANDARD_NAME ","
+                                  G_FILE_ATTRIBUTE_TRASH_ORIG_PATH ","
+                                  G_FILE_ATTRIBUTE_TRASH_DELETION_DATE,
+                                  G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    while (e && (ginfo = g_file_enumerator_next_file(e, NULL, NULL)))
+    {
+        const char* op = g_file_info_get_attribute_byte_string(ginfo, G_FILE_ATTRIBUTE_TRASH_ORIG_PATH);
+
+        if (op && g_hash_table_contains(wanted, op))
         {
-            if (g_str_has_suffix(name, ".trashinfo"))
+            GFile* file = g_file_enumerator_get_child(e, ginfo);
+
+            if (file)
             {
-                char *file = g_build_filename(info_dir, name, NULL), *path, *date;
-
-                if (read_trashinfo(file, &path, &date))
-                {
-                    char* item = g_strndup(name, strlen(name) - strlen(".trashinfo"));
-
-                    trash_remember_newest(newest, path, item, date);
-                    g_free(item);
-                }
-                g_free(path);
-                g_free(date);
-                g_free(file);
+                trash_remember_newest(newest, op, file,
+                    g_file_info_get_attribute_byte_string(ginfo, G_FILE_ATTRIBUTE_TRASH_DELETION_DATE));
+                g_object_unref(file);
             }
         }
-        if (dir)
-            g_dir_close(dir);
+        g_object_unref(ginfo);
+    }
+    if (e)
+    {
+        g_file_enumerator_close(e, NULL, NULL);
+        g_object_unref(e);
     }
 
     for (l = gfiles; l; l = l->next)
     {
-        char* orig = g_file_get_path(G_FILE(l->data));
-        TrashItem* item = NULL;
+    char* op = g_file_get_path(G_FILE(l->data));
+    char* rp = op ? trash_resolve_path(op) : NULL;
+    TrashItem* item = (rp || op) ? g_hash_table_lookup(newest, rp ? rp : op) : NULL;
 
-        if (orig && n < TRASH_FULL_SCAN)
-        {
-            /* few items: only look at the info files that can be this one */
-            /* a second item with the same name is stored as "name.2.ext" or "name.ext.2"
-               (it depends on who trashed it), so only the part before the first dot counts */
-            char* base = g_path_get_basename(orig);
-            char* dot = strchr(base + (base[0] ? 1 : 0), '.');
-            GDir* dir = g_dir_open(info_dir, 0, NULL);
-            const char* name;
-
-            if (dot)
-                *dot = '\0';
-            while (dir && (name = g_dir_read_name(dir)))
-            {
-                if (g_str_has_suffix(name, ".trashinfo") && g_str_has_prefix(name, base))
-                {
-                    char *file = g_build_filename(info_dir, name, NULL), *path, *date;
-
-                    if (read_trashinfo(file, &path, &date) && strcmp(path, orig) == 0)
-                    {
-                        char* it = g_strndup(name, strlen(name) - strlen(".trashinfo"));
-
-                        trash_remember_newest(newest, path, it, date);
-                        g_free(it);
-                    }
-                    g_free(path);
-                    g_free(date);
-                    g_free(file);
-                }
-            }
-            if (dir)
-                g_dir_close(dir);
-            g_free(base);
-        }
-        if (orig)
-            item = g_hash_table_lookup(newest, orig);
-        if (item)
-        {
-            char* in_trash = g_build_filename(files_dir, item->name, NULL);
-            char* info_name = g_strconcat(item->name, ".trashinfo", NULL);
-
-            g_ptr_array_add(to, g_file_new_for_path(in_trash));
-            g_ptr_array_add(info, g_build_filename(info_dir, info_name, NULL));
-            g_free(in_trash);
-            g_free(info_name);
-        }
-        else
-            all = FALSE;
-        g_free(orig);
+    if (item)
+        g_ptr_array_add(to, g_object_ref(item->file));
+    else
+        all = FALSE;
+    g_free(rp);
+    g_free(op);
     }
     g_hash_table_destroy(newest);
-    g_free(trash);
-    g_free(info_dir);
-    g_free(files_dir);
+    g_hash_table_destroy(wanted);
+    g_object_unref(trash_root);
     return all;
 }
 
-/* ---- recording ---- */
 
 static void record_trash_files(GList* gfiles, const char* problem)
 {
@@ -276,8 +250,7 @@ static void record_trash_files(GList* gfiles, const char* problem)
     if (problem)
         e->problem = g_strdup_printf(_("the operation can't be undone because %s"), problem);
     else if (!trash_find_all(gfiles, e->to, e->info))
-        e->problem = g_strdup(_("some of the trashed items can't be found in your trash can any more"
-                                " (only the trash can in your home folder is supported)"));
+        e->problem = g_strdup(_("some of the trashed items can't be found in your trash can any more"));
     history_push(e);
 }
 
@@ -507,11 +480,16 @@ static char* run_entry(UndoEntry* e)
     {
         GFile* from = g_ptr_array_index(e->from, i);
         GFile* to = g_ptr_array_index(e->to, i);
+        GFileCopyFlags flags = G_FILE_COPY_NOFOLLOW_SYMLINKS;
         GError* err = NULL;
 
-        /* no copying: if it can't simply be moved back, it is not undone */
-        if (!g_file_move(to, from, G_FILE_COPY_NOFOLLOW_SYMLINKS | G_FILE_COPY_NO_FALLBACK_FOR_MOVE,
-                         NULL, NULL, NULL, &err))
+        /* Restoring from trash needs the copy+delete fallback: GIO treats the
+         * trash as a separate "mount", so a plain rename isn't possible and
+         * G_FILE_COPY_NO_FALLBACK_FOR_MOVE would make every restore fail. */
+        if (e->type != UNDO_TRASH)
+            flags |= G_FILE_COPY_NO_FALLBACK_FOR_MOVE;
+
+        if (!g_file_move(to, from, flags, NULL, NULL, NULL, &err))
         {
             char* problem = g_strdup_printf(_("%u of %u items were put back, then: %s"),
                                             i, e->from->len, err->message);
@@ -520,7 +498,7 @@ static char* run_entry(UndoEntry* e)
             return problem;
         }
         if (e->type == UNDO_TRASH && i < e->info->len)
-            g_unlink(g_ptr_array_index(e->info, i)); /* it is not in the trash can any more */
+            g_unlink(g_ptr_array_index(e->info, i));
     }
     return NULL;
 }
