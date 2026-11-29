@@ -609,14 +609,15 @@ static void dnd_check_stale_selection(GtkWidget* w, GdkDragContext* ctx)
         dnd_src_files_free();
         fm_undo_forget_drag_sources();
         dnd_src_files = g_ptr_array_new_with_free_func(dnd_src_file_free);
-        for (l = fm_file_info_list_peek_head_link(sel), n = 0; l && n < DND_CHECK_MAX;
-             l = l->next, n++)
+        for (l = fm_file_info_list_peek_head_link(sel), n = 0; l; l = l->next, n++)
         {
             DndSrcFile* f = g_new0(DndSrcFile, 1);
             GFileInfo* gi;
 
             f->file = fm_path_to_gfile(fm_file_info_get_path(l->data));
-            if (g_file_is_native(f->file)
+            /* every file is noted (undo.c needs the whole list), but only the
+               first DND_CHECK_MAX are looked at on the disk */
+            if (n < DND_CHECK_MAX && g_file_is_native(f->file)
                 && (gi = g_file_query_info(f->file, "id::file",
                                            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL)))
             {
@@ -624,7 +625,10 @@ static void dnd_check_stale_selection(GtkWidget* w, GdkDragContext* ctx)
                 g_object_unref(gi);
             }
             fm_undo_note_drag_source(f->file, f->id); /* even without an id */
-            g_ptr_array_add(dnd_src_files, f);
+            if (n < DND_CHECK_MAX)
+                g_ptr_array_add(dnd_src_files, f);
+            else
+                dnd_src_file_free(f);
         }
     }
     fm_file_info_list_unref(sel);
