@@ -1,9 +1,22 @@
-Drag and Drop on wayland seems night unfixable. I guess I should soldier it out with thunar...
-
 pacman -S libfm-gtk3 libfm intltool
 ./autogen.sh
 ./configure --prefix=/usr/local --with-gtk=3
 make -j"$(nproc)"
 
+Wayland:
+Fixed drag and drop breaking pcmanfm. (this happens with vanilla pcmanfm on wayland)
+
+Opinionated changes:
+
 (Reguar search: ctrl+j "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisks are especially taken into consideration.
  ctrl+f is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.)  
+
+pcmanfm no longer has a setting for enabling trash can, now trash is used all the time if you press the delete button. The right click menu only has a delete option. (this is necessary, because libfm actively fights us otherwise) 
+However the edit menu has a trash option, so it's still possible to trash something mouse only, however inconvenient it is, I know. 
+
+I disagree with the pcmanfm team on ctrl+z undo being useless. So pcmanfm now has this feature, but with the caveat that the usual pain point undos will not work by design. 
+Aka if you overwrite something, delete something, or you interrupt 5000 files moving from one place to another half way, then you are on your own. The goal here is that you can still undo accidental renames, trashing or file drags that happen in typical use cases.
+
+
+All applicable rights & credit goes to the original pcmanfm creators. (https://github.com/lxde/pcmanfm?tab=GPL-2.0-1-ov-file GPL 2 licence) 
+
