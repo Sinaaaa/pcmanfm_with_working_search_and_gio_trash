@@ -178,6 +178,7 @@ static const char main_menu_xml[] =
     "<toolitem action='Next'/>"
     "<toolitem action='Up'/>"
     "<toolitem action='Home'/>"
+    "<toolitem action='Trash'/>"
     "<toolitem action='Go'/>"
 "</toolbar>"
 "<accelerator action='Location2'/>"
