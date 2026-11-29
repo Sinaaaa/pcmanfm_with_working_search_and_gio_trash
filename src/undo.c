@@ -207,7 +207,7 @@ static gboolean trash_find_all(GList* gfiles, GPtrArray* to, GPtrArray* info)
             if (file)
             {
                 trash_remember_newest(newest, op, file,
-                    g_file_info_get_attribute_byte_string(ginfo, G_FILE_ATTRIBUTE_TRASH_DELETION_DATE));
+                    g_file_info_get_attribute_string(ginfo, G_FILE_ATTRIBUTE_TRASH_DELETION_DATE));
                 g_object_unref(file);
             }
         }
@@ -261,6 +261,21 @@ void fm_undo_record_trash(GList* gfiles)
     record_trash_files(gfiles, NULL);
 }
 
+/* A drop of our own files while none of our drags is open, or of other files
+ * than the open drag has, comes from a drag that is long over: libfm's drop
+ * target kept its list and acts on it late. Such a drop must do nothing. The
+ * files-dropped hook can't stop it, so it only notes the time, and the job
+ * that follows at once is cancelled (or, if it got to run, moved back). */
+gboolean fm_tab_page_drag_active(void); /* tab-page.c */
+static gint64 stale_drop_time = 0;
+#define STALE_DROP_WINDOW_S 5
+
+static gboolean stale_drop_pending(void)
+{
+    return stale_drop_time != 0
+           && g_get_monotonic_time() - stale_drop_time < STALE_DROP_WINDOW_S * G_USEC_PER_SEC;
+}
+
 /* ---- a move that took the wrong file ----
  *
  * When a drag starts, tab-page.c tells us which files are dragged and their
@@ -287,14 +302,14 @@ void fm_undo_note_drag_source(GFile* file, const char* id)
 {
     char* uri;
 
-    if (!id)
-        return;
     if (!drag_srcs)
         drag_srcs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     uri = g_file_get_uri(file);
-    g_hash_table_replace(drag_srcs, uri, g_strdup(id));
+    g_hash_table_replace(drag_srcs, uri, g_strdup(id ? id : "")); /* "": no identity known */
     drag_srcs_time = g_get_monotonic_time();
 }
+
+static gboolean revert_stale = FALSE; /* the move that just finished was a stale drop */
 
 static gboolean wrong_file_moved(GFile* from, GFile* to)
 {
@@ -308,7 +323,7 @@ static gboolean wrong_file_moved(GFile* from, GFile* to)
     key = g_file_get_uri(from);
     noted = g_hash_table_lookup(drag_srcs, key);
     g_free(key);
-    if (!noted)
+    if (!noted || !noted[0])
         return FALSE;
     gi = g_file_query_info(to, "id::file", G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
     if (!gi)
@@ -351,7 +366,7 @@ static void record_move_job(FmFileOpsJob* job, const char* problem)
             g_object_unref(to);
             continue;
         }
-        if (!problem && wrong_file_moved(from, to) && !file_present(from)
+        if (!problem && (revert_stale || wrong_file_moved(from, to)) && !file_present(from)
             && g_file_move(to, from, G_FILE_COPY_NOFOLLOW_SYMLINKS, NULL, NULL, NULL, NULL))
         {
             char* name = g_file_get_basename(from);
@@ -416,19 +431,36 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
     if (!obj || !FM_IS_FILE_OPS_JOB(obj))
         return TRUE;
     job = FM_FILE_OPS_JOB(obj);
+    g_debug("undo: 'prepared' seen, job type %d, dragged sources known: %s",
+            (int)job->type, drag_srcs ? "yes" : "no");
+    if (stale_drop_pending() && (job->type == FM_FILE_OP_MOVE || job->type == FM_FILE_OP_COPY))
+    {
+        stale_drop_time = 0;
+        g_object_set_data(obj, UNDO_VETO_KEY, GINT_TO_POINTER(1));
+        fm_job_cancel(FM_JOB(job));
+        g_idle_add(show_wrong_move_idle, g_strdup(
+            _("A drop that belonged to an earlier drag was stopped. Nothing was moved.")));
+        return TRUE;
+    }
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)
         || !job->srcs || !drag_srcs
         || g_get_monotonic_time() - drag_srcs_time > 300 * G_USEC_PER_SEC)
         return TRUE;
+    g_debug("undo: job prepared, checking its sources against the dragged files");
     for (l = fm_path_list_peek_head_link(job->srcs); l; l = l->next)
     {
         GFile* from = fm_path_to_gfile(FM_PATH(l->data));
         char* key = g_file_get_uri(from);
         const char* noted = g_hash_table_lookup(drag_srcs, key);
-        GFileInfo* gi = noted ? g_file_query_info(from, "id::file",
-                                    G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL) : NULL;
+        GError* err = NULL;
+        GFileInfo* gi = (noted && noted[0]) ? g_file_query_info(from, "id::file",
+                                    G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, &err) : NULL;
         const char* now_id = gi ? g_file_info_get_attribute_string(gi, "id::file") : NULL;
-        gboolean other = now_id && strcmp(noted, now_id) != 0;
+        /* another file there, or none at all */
+        gboolean other = (now_id && strcmp(noted, now_id) != 0)
+                         || (noted && noted[0] && !gi && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_NOT_FOUND));
+
+        g_clear_error(&err);
 
         if (other)
         {
@@ -439,7 +471,7 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
             fm_job_cancel(FM_JOB(job));
             g_idle_add(show_wrong_move_idle, g_strdup_printf(
                 _("While it was being dragged, \"%s\" was replaced by a different file "
-                  "with the same name. Nothing was moved."), name));
+                  "with the same name, or it is gone. Nothing was moved."), name));
             g_free(name);
         }
         if (gi)
@@ -448,6 +480,120 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
         g_object_unref(from);
         if (other)
             break;
+    }
+    return TRUE;
+}
+
+/* ---- a dropped file that is not where the drag found it ----
+ *
+ * libfm's FmDndDest builds its own list of paths from the dragged files and
+ * keeps it until the drop; "files-dropped" hands that very list to the move or
+ * copy. This hook runs just before libfm's own handler of the signal and
+ * fixes the list in place: if a path no longer leads to the file that was
+ * dragged (it was renamed or moved from outside, maybe another file got its
+ * name), the dragged file is looked up by its identity in the same folder and
+ * its current path takes the place of the stale one. So the file that was
+ * dragged is the file that moves, and nothing else. A file that cannot be
+ * found is left alone, hook_job_prepared() then stops the job. */
+static GFile* find_file_by_id(GFile* gone, const char* id)
+{
+    GFile* parent = g_file_get_parent(gone);
+    GFile* found = NULL;
+    GFileEnumerator* en;
+    GFileInfo* gi;
+    int n = 0;
+
+    if (!parent)
+        return NULL;
+    en = g_file_enumerate_children(parent, "standard::name,id::file",
+                                   G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    while (en && !found && n++ < 100000 && (gi = g_file_enumerator_next_file(en, NULL, NULL)))
+    {
+        const char* c = g_file_info_get_attribute_string(gi, "id::file");
+
+        if (c && strcmp(c, id) == 0)
+            found = g_file_get_child(parent, g_file_info_get_name(gi));
+        g_object_unref(gi);
+    }
+    if (en)
+    {
+        g_file_enumerator_close(en, NULL, NULL);
+        g_object_unref(en);
+    }
+    g_object_unref(parent);
+    return found;
+}
+
+static gboolean hook_files_dropped(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    FmPathList* files = n > 5 ? g_value_get_pointer(&pv[5]) : NULL;
+    GList* l;
+
+    guint info_type = n > 4 ? g_value_get_uint(&pv[4]) : 0;
+    gboolean fresh = drag_srcs && g_get_monotonic_time() - drag_srcs_time <= 300 * G_USEC_PER_SEC;
+
+    g_debug("undo: files-dropped seen (%u values), info type %u, dragged sources known: %s, drag open: %s",
+            n, info_type, fresh ? "yes" : "no", fm_tab_page_drag_active() ? "yes" : "no");
+    stale_drop_time = 0;
+    if (!files)
+        return TRUE;
+    if (info_type == FM_DND_DEST_TARGET_FM_LIST) /* files of ours */
+    {
+        gboolean stale = !fm_tab_page_drag_active();
+
+        for (l = fm_path_list_peek_head_link(files); l && !stale && fresh; l = l->next)
+        {
+            GFile* gf = fm_path_to_gfile(l->data);
+            char* uri = g_file_get_uri(gf);
+
+            stale = !g_hash_table_contains(drag_srcs, uri); /* not what was dragged */
+            g_free(uri);
+            g_object_unref(gf);
+        }
+        if (stale)
+        {
+            g_debug("undo: this drop does not belong to an open drag, it will be stopped");
+            stale_drop_time = g_get_monotonic_time();
+            return TRUE;
+        }
+    }
+    if (!fresh)
+        return TRUE;
+    for (l = fm_path_list_peek_head_link(files); l; l = l->next)
+    {
+        FmPath* p = l->data;
+        GFile* from = fm_path_to_gfile(p);
+        char* key = g_file_get_uri(from);
+        const char* noted = g_hash_table_lookup(drag_srcs, key);
+
+        if (noted && noted[0] && g_file_is_native(from))
+        {
+            GFileInfo* gi = g_file_query_info(from, "id::file",
+                                              G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+            const char* now_id = gi ? g_file_info_get_attribute_string(gi, "id::file") : NULL;
+
+            if (!gi || (now_id && strcmp(noted, now_id) != 0))
+            {
+                GFile* found = find_file_by_id(from, noted);
+
+                if (found)
+                {
+                    char* uri = g_file_get_uri(found);
+
+                    g_debug("undo: dropped %s is not the dragged file, using %s instead", key, uri);
+                    g_free(uri);
+                    l->data = fm_path_new_for_gfile(found);
+                    fm_path_unref(p);
+                    g_object_unref(found);
+                }
+                else
+                    g_debug("undo: dropped %s is not the dragged file and that is not in its folder", key);
+            }
+            if (gi)
+                g_object_unref(gi);
+        }
+        g_free(key);
+        g_object_unref(from);
     }
     return TRUE;
 }
@@ -461,6 +607,7 @@ static gboolean hook_job_finished(GSignalInvocationHint* ihint, guint n, const G
     if (!obj || !FM_IS_FILE_OPS_JOB(obj) || g_object_get_data(obj, UNDO_VETO_KEY))
         return TRUE;
     job = FM_FILE_OPS_JOB(obj);
+    g_debug("undo: job finished, type %d", (int)job->type);
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_TRASH)
         || !job->srcs || fm_path_list_is_empty(job->srcs))
         return TRUE;
@@ -469,11 +616,22 @@ static gboolean hook_job_finished(GSignalInvocationHint* ihint, guint n, const G
     else if (g_object_get_data(obj, UNDO_BAD_KEY))
         problem = _("an error or a name conflict came up while it ran");
 
+    revert_stale = stale_drop_pending() && job->type == FM_FILE_OP_MOVE;
+    stale_drop_time = 0;
     if (job->type == FM_FILE_OP_MOVE)
         record_move_job(job, problem);
     else
         record_trash_job(job, problem);
+    revert_stale = FALSE;
     return TRUE;
+}
+
+/* A signal is only known once the class of its type has been set up, which
+ * libfm does when the first instance is made - too late for us here. */
+static guint lookup_signal(const char* name, GType type)
+{
+    g_type_class_ref(type); /* kept for good */
+    return g_signal_lookup(name, type);
 }
 
 void fm_undo_init(void)
@@ -493,10 +651,15 @@ void fm_undo_init(void)
     id = g_signal_lookup("ask", FM_TYPE_JOB);
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_flag, NULL, NULL);
-    id = g_signal_lookup("prepared", fm_file_ops_job_get_type());
+    id = lookup_signal("files-dropped", fm_dnd_dest_get_type());
+    g_debug("undo: files-dropped signal id %u", id);
+    if (id)
+        g_signal_add_emission_hook(id, 0, hook_files_dropped, NULL, NULL);
+    id = lookup_signal("prepared", fm_file_ops_job_get_type());
+    g_debug("undo: prepared signal id %u", id);
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_prepared, NULL, NULL);
-    id = g_signal_lookup("ask-rename", fm_file_ops_job_get_type());
+    id = lookup_signal("ask-rename", fm_file_ops_job_get_type());
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_flag, NULL, NULL);
 }

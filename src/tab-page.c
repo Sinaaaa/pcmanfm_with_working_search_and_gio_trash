@@ -418,6 +418,13 @@ static void dnd_src_files_free(void)
     }
 }
 
+/* is one of our own drags open? (used by undo.c to tell stale drops) */
+static gboolean dnd_is_active(void);
+gboolean fm_tab_page_drag_active(void)
+{
+    return dnd_is_active();
+}
+
 static void dnd_forget(void)
 {
     dnd_src_files_free();
@@ -614,9 +621,9 @@ static void dnd_check_stale_selection(GtkWidget* w, GdkDragContext* ctx)
                                            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL)))
             {
                 f->id = g_strdup(g_file_info_get_attribute_string(gi, "id::file"));
-                fm_undo_note_drag_source(f->file, f->id);
                 g_object_unref(gi);
             }
+            fm_undo_note_drag_source(f->file, f->id); /* even without an id */
             g_ptr_array_add(dnd_src_files, f);
         }
     }
@@ -694,6 +701,17 @@ static void dnd_verify_sources(GtkWidget* w, GdkDragContext* ctx)
     }
 }
 
+/* A drag older than this is taken as dead: a drop that comes after it is
+ * stopped (see undo.c, "stale drop"). */
+#define DND_MAX_AGE_S 10
+static gint64 dnd_begin_time = 0;
+
+static gboolean dnd_is_active(void)
+{
+    return dnd_active != NULL
+           && g_get_monotonic_time() - dnd_begin_time < DND_MAX_AGE_S * G_USEC_PER_SEC;
+}
+
 static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
                                     const GValue* pv, gpointer data)
 {
@@ -704,7 +722,10 @@ static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
     if (dnd_active && dnd_active != ctx)
         dnd_cancel_stale("a new drag began");
     if (dnd_active != ctx)
+    {
         dnd_active = g_object_ref(ctx);
+        dnd_begin_time = g_get_monotonic_time();
+    }
     dnd_activity = g_get_monotonic_time();
     dnd_check_stale_selection(g_value_get_object(&pv[0]), ctx);
     return TRUE;
