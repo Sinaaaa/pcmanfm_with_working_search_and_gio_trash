@@ -9,8 +9,8 @@ Fixed -or at least largely mitigated- drag and drop breaking pcmanfm. (this happ
 
 Opinionated changes:
 
-(Reguar search: ctrl+j "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisks are especially taken into consideration.
- ctrl+f is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.)  
+Reguar search: ctrl+j "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisks are especially taken into consideration.
+ ctrl+f is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.
 
 pcmanfm no longer has a setting for enabling trash can, now trash is used all the time if you press the delete button. The right click menu only has a delete option. (this is necessary, because libfm actively fights us otherwise) 
 However the edit menu has a trash option, so it's still possible to trash something mouse only, however inconvenient it is, I know. 
