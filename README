@@ -5,7 +5,7 @@ pacman -S libfm-gtk3 libfm intltool
 make -j"$(nproc)"
 
 Wayland:
-Fixed drag and drop breaking pcmanfm. (this happens with vanilla pcmanfm on wayland)
+Fixed -or at least largely mitigated- drag and drop breaking pcmanfm. (this happens with vanilla pcmanfm on wayland)
 
 Opinionated changes:
 
