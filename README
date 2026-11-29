@@ -4,8 +4,17 @@ pacman -S libfm-gtk3 libfm intltool
 ./configure --prefix=/usr/local --with-gtk=3
 make -j"$(nproc)"
 
+General:
+
+Fixed file icons flickering when opening exorbitatnly large folders with thousands of files in them. 
+This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting a headache.
+
+Fixed the scroll tab getting cropped off if the window gets too thin. This is also a tradeoff, now the scrollbar is always visible, even if there is nothing to scroll. 
+
 Wayland:
+
 Fixed -or at least largely mitigated- drag and drop breaking pcmanfm. (this happens with vanilla pcmanfm on wayland)
+
 
 Opinionated changes:
 
@@ -18,6 +27,8 @@ However the edit menu has a trash option, so it's still possible to trash someth
 I disagree with the pcmanfm team on ctrl+z undo being useless. So pcmanfm now has this feature, but with the caveat that the usual pain point undos will not work by design. 
 Aka if you overwrite something, delete something, or you interrupt 5000 files moving from one place to another half way, then you are on your own. The goal here is that you can still undo accidental renames, trashing or file drags that happen in typical use cases.
 
+Ctrl+scroll zooming is removed, now there are 4 size options in the upper right corner (S,M,XL,XXL), also if "preserve this folder's settings" is enabled in the view menu, 
+then this size selection will be remembered, alas this is also a somewhat janky tradeoff, because libfm fights back quite vigorously. Anyway I like this & that's that ^
 
 All applicable rights & credit goes to the original pcmanfm creators. (https://github.com/lxde/pcmanfm?tab=GPL-2.0-1-ov-file GPL 2 licence) 
 
