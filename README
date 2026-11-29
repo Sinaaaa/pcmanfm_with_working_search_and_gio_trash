@@ -3,6 +3,8 @@ pacman -S libfm-gtk3 libfm intltool
 ./autogen.sh
 ./configure --prefix=/usr/local --with-gtk=3
 make -j"$(nproc)"
+Launch as G_MESSAGES_DEBUG=all pcmanfm for some debug information, some of it actually new relating to drag & drop being incredibly finnicky. 
+
 
 General:
 
