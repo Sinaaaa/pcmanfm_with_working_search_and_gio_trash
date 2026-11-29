@@ -43,6 +43,7 @@ typedef struct
     GPtrArray* to;   /* GFile*: where they are now (trash: the file in the trash can) */
     GPtrArray* info; /* char*: the .trashinfo files (trashed items only) */
     char* problem;   /* if set, this can't be undone, and that is why */
+    gint64 time;     /* when it was done (monotonic, microseconds) */
 } UndoEntry;
 
 /* Resolve symlinks in the parent directory: the item itself is gone
@@ -72,6 +73,7 @@ static UndoEntry* entry_new(UndoType type)
     UndoEntry* e = g_new0(UndoEntry, 1);
 
     e->type = type;
+    e->time = g_get_monotonic_time();
     e->from = g_ptr_array_new_with_free_func(g_object_unref);
     e->to = g_ptr_array_new_with_free_func(g_object_unref);
     e->info = g_ptr_array_new_with_free_func(g_free);
@@ -259,6 +261,74 @@ void fm_undo_record_trash(GList* gfiles)
     record_trash_files(gfiles, NULL);
 }
 
+/* ---- a move that took the wrong file ----
+ *
+ * When a drag starts, tab-page.c tells us which files are dragged and their
+ * identity (device:inode). If another file got the same name while the drag
+ * was open (renamed or moved from outside, then a new file created), the drop
+ * would move that one. A move within one filesystem keeps the inode, so when
+ * a finished move left a different inode at the destination, the wrong file
+ * was moved and it is moved back. Moves between filesystems are not judged,
+ * their inodes change legitimately. Folders are judged by their own inode,
+ * not by what is inside. */
+static GHashTable* drag_srcs = NULL; /* uri -> id::file */
+static gint64 drag_srcs_time = 0;
+
+void fm_undo_forget_drag_sources(void)
+{
+    if (drag_srcs)
+    {
+        g_hash_table_destroy(drag_srcs);
+        drag_srcs = NULL;
+    }
+}
+
+void fm_undo_note_drag_source(GFile* file, const char* id)
+{
+    char* uri;
+
+    if (!id)
+        return;
+    if (!drag_srcs)
+        drag_srcs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    uri = g_file_get_uri(file);
+    g_hash_table_replace(drag_srcs, uri, g_strdup(id));
+    drag_srcs_time = g_get_monotonic_time();
+}
+
+static gboolean wrong_file_moved(GFile* from, GFile* to)
+{
+    char* key;
+    const char *noted, *c1, *c2, *now_id;
+    GFileInfo* gi;
+    gboolean wrong = FALSE;
+
+    if (!drag_srcs || g_get_monotonic_time() - drag_srcs_time > 300 * G_USEC_PER_SEC)
+        return FALSE;
+    key = g_file_get_uri(from);
+    noted = g_hash_table_lookup(drag_srcs, key);
+    g_free(key);
+    if (!noted)
+        return FALSE;
+    gi = g_file_query_info(to, "id::file", G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    if (!gi)
+        return FALSE;
+    now_id = g_file_info_get_attribute_string(gi, "id::file");
+    if (now_id && (c1 = strchr(noted, ':')) && (c2 = strchr(now_id, ':'))
+        && (c1 - noted) == (c2 - now_id) && strncmp(noted, now_id, c1 - noted) == 0
+        && strcmp(noted, now_id) != 0) /* same device, other inode */
+        wrong = TRUE;
+    g_object_unref(gi);
+    return wrong;
+}
+
+static gboolean show_wrong_move_idle(gpointer msg)
+{
+    fm_show_error(NULL, NULL, msg);
+    g_free(msg);
+    return FALSE;
+}
+
 static void record_move_job(FmFileOpsJob* job, const char* problem)
 {
     GFile* dest;
@@ -277,6 +347,19 @@ static void record_move_job(FmFileOpsJob* job, const char* problem)
 
         if (g_file_equal(from, to)) /* moved onto itself: nothing happened */
         {
+            g_object_unref(from);
+            g_object_unref(to);
+            continue;
+        }
+        if (!problem && wrong_file_moved(from, to) && !file_present(from)
+            && g_file_move(to, from, G_FILE_COPY_NOFOLLOW_SYMLINKS, NULL, NULL, NULL, NULL))
+        {
+            char* name = g_file_get_basename(from);
+
+            g_idle_add(show_wrong_move_idle, g_strdup_printf(
+                _("While it was being dragged, \"%s\" was replaced by a different file "
+                  "with the same name. The move took the wrong file, so it was moved back."), name));
+            g_free(name);
             g_object_unref(from);
             g_object_unref(to);
             continue;
@@ -318,13 +401,64 @@ static gboolean hook_job_flag(GSignalInvocationHint* ihint, guint n, const GValu
     return TRUE;
 }
 
+/* A move or copy is about to start: is every source still the file that was
+ * dragged? libfm takes the list of files when the drag starts and keeps it,
+ * so a file swapped in under a dragged name during the drag would be taken
+ * instead. If one was, the job is cancelled before it touches anything. */
+#define UNDO_VETO_KEY "fm-undo-vetoed"
+
+static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    GObject* obj = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+    FmFileOpsJob* job;
+    GList* l;
+
+    if (!obj || !FM_IS_FILE_OPS_JOB(obj))
+        return TRUE;
+    job = FM_FILE_OPS_JOB(obj);
+    if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)
+        || !job->srcs || !drag_srcs
+        || g_get_monotonic_time() - drag_srcs_time > 300 * G_USEC_PER_SEC)
+        return TRUE;
+    for (l = fm_path_list_peek_head_link(job->srcs); l; l = l->next)
+    {
+        GFile* from = fm_path_to_gfile(FM_PATH(l->data));
+        char* key = g_file_get_uri(from);
+        const char* noted = g_hash_table_lookup(drag_srcs, key);
+        GFileInfo* gi = noted ? g_file_query_info(from, "id::file",
+                                    G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL) : NULL;
+        const char* now_id = gi ? g_file_info_get_attribute_string(gi, "id::file") : NULL;
+        gboolean other = now_id && strcmp(noted, now_id) != 0;
+
+        if (other)
+        {
+            char* name = g_file_get_basename(from);
+
+            g_debug("undo: source %s is not the file that was dragged, cancelling the job", key);
+            g_object_set_data(obj, UNDO_VETO_KEY, GINT_TO_POINTER(1));
+            fm_job_cancel(FM_JOB(job));
+            g_idle_add(show_wrong_move_idle, g_strdup_printf(
+                _("While it was being dragged, \"%s\" was replaced by a different file "
+                  "with the same name. Nothing was moved."), name));
+            g_free(name);
+        }
+        if (gi)
+            g_object_unref(gi);
+        g_free(key);
+        g_object_unref(from);
+        if (other)
+            break;
+    }
+    return TRUE;
+}
+
 static gboolean hook_job_finished(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
 {
     GObject* obj = n > 0 ? g_value_get_object(&pv[0]) : NULL;
     FmFileOpsJob* job;
     const char* problem = NULL;
 
-    if (!obj || !FM_IS_FILE_OPS_JOB(obj))
+    if (!obj || !FM_IS_FILE_OPS_JOB(obj) || g_object_get_data(obj, UNDO_VETO_KEY))
         return TRUE;
     job = FM_FILE_OPS_JOB(obj);
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_TRASH)
@@ -359,12 +493,46 @@ void fm_undo_init(void)
     id = g_signal_lookup("ask", FM_TYPE_JOB);
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_flag, NULL, NULL);
+    id = g_signal_lookup("prepared", fm_file_ops_job_get_type());
+    if (id)
+        g_signal_add_emission_hook(id, 0, hook_job_prepared, NULL, NULL);
     id = g_signal_lookup("ask-rename", fm_file_ops_job_get_type());
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_flag, NULL, NULL);
 }
 
 /* ---- renaming ---- */
+
+/* How the name @file figures in the renames of the last @seconds seconds:
+ *   0  not at all
+ *   1  once or more as the old name or as the new name (never both)
+ *   2  as the old name of one rename and the new name of another: the name
+ *      was vacated and taken again, e.g. two files swapped their names, so
+ *      what is at that name now may be a different file than a moment ago. */
+int fm_undo_name_state(GFile* file, guint seconds)
+{
+    gint64 now = g_get_monotonic_time();
+    gboolean as_from = FALSE, as_to = FALSE;
+    GList* l;
+
+    for (l = g_queue_peek_head_link(&history); l; l = l->next) /* newest first */
+    {
+        UndoEntry* e = l->data;
+        guint i;
+
+        if (now - e->time > (gint64)seconds * G_USEC_PER_SEC)
+            break;
+        if (e->type != UNDO_RENAME)
+            continue;
+        for (i = 0; i < e->from->len; i++)
+            if (g_file_equal(g_ptr_array_index(e->from, i), file))
+                as_from = TRUE;
+        for (i = 0; i < e->to->len; i++)
+            if (g_file_equal(g_ptr_array_index(e->to, i), file))
+                as_to = TRUE;
+    }
+    return (as_from && as_to) ? 2 : (as_from || as_to) ? 1 : 0;
+}
 
 void fm_undo_rename(GtkWindow* parent, FmPath* path)
 {

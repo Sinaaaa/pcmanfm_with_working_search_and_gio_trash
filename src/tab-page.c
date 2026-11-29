@@ -393,8 +393,34 @@ static GdkDragContext* dnd_active = NULL;  /* source context of the open drag */
 static gint64 dnd_activity = 0;            /* last drag-begin / drag-data-get */
 static guint dnd_watchdog_id = 0;
 
+/* The files the open drag was started with, and their identity (device and
+ * inode) then. A rename or "mv" from outside while the drag is open can put
+ * another file under the same name; it is noticed when the drop asks for the
+ * data, see dnd_verify_sources(). */
+typedef struct { GFile* file; char* id; } DndSrcFile;
+static GPtrArray* dnd_src_files = NULL;
+
+static void dnd_src_file_free(gpointer p)
+{
+    DndSrcFile* f = p;
+
+    g_object_unref(f->file);
+    g_free(f->id);
+    g_free(f);
+}
+
+static void dnd_src_files_free(void)
+{
+    if (dnd_src_files)
+    {
+        g_ptr_array_free(dnd_src_files, TRUE);
+        dnd_src_files = NULL;
+    }
+}
+
 static void dnd_forget(void)
 {
+    dnd_src_files_free();
     if (dnd_watchdog_id)
     {
         g_source_remove(dnd_watchdog_id);
@@ -416,6 +442,7 @@ static void dnd_cancel_stale(const char* why)
         return;
     g_debug("drag and drop: cancelling a drag that never ended (%s)", why);
     dnd_active = NULL; /* the drag-end this causes must not find it again */
+    dnd_src_files_free();
     if (dnd_watchdog_id)
     {
         g_source_remove(dnd_watchdog_id);
@@ -468,6 +495,205 @@ static void dnd_schedule_check(guint seconds)
     dnd_watchdog_id = g_timeout_add_seconds(seconds, dnd_watchdog, NULL);
 }
 
+/* ---- a drag of a file the view is wrong about ----
+ *
+ * After a rename the view keeps showing the old name until libfm has noticed
+ * the change in the folder, which can take a while under load. A drag started
+ * from that stale item would move "OLD_NAME", which is gone, and fail - or,
+ * if two files swapped their names, would move the other file. Dragging is
+ * therefore refused (the drag is cancelled and the folder reloaded, so that
+ * the next try sees the truth) when a selected file
+ *  - is not there any more (renamed, deleted or moved from outside, ...), or
+ *  - has a name that was recently vacated and taken again (a swap) - this
+ *    cannot be told from the disk alone, so it is refused for a few seconds, or
+ *  - has a recently renamed name and its size or modification time differ
+ *    from what the view shows, i.e. it is another file now.
+ * Only local files are looked at, a stat on a remote one could stall the UI,
+ * and at most DND_CHECK_MAX of the selected ones. */
+#define DND_RENAME_MAX_AGE_S 300  /* renames this recent are checked in detail */
+#define DND_SWAP_SETTLE_S    5    /* a swapped name is not trusted for this long */
+#define DND_CHECK_MAX        500
+
+int fm_undo_name_state(GFile* file, guint seconds); /* undo.c: 0 none, 1 renamed, 2 reused */
+void fm_undo_forget_drag_sources(void);              /* undo.c */
+void fm_undo_note_drag_source(GFile* file, const char* id);
+
+typedef struct
+{
+    GdkDragContext* ctx;
+    FmFolder* folder;
+} DndStale;
+
+static gboolean dnd_file_is_stale(FmFileInfo* fi)
+{
+    GFile* gf = fm_path_to_gfile(fm_file_info_get_path(fi));
+    GFileInfo* gi;
+    GError* err = NULL;
+    gboolean stale = FALSE;
+
+    if (g_file_is_native(gf))
+    {
+        gi = g_file_query_info(gf, "standard::type,standard::size,time::modified",
+                               G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, &err);
+        if (!gi)
+        {
+            /* other errors (permissions...) are not our business */
+            stale = g_error_matches(err, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+            g_clear_error(&err);
+        }
+        else
+        {
+            if (fm_undo_name_state(gf, DND_SWAP_SETTLE_S) == 2)
+                stale = TRUE;
+            else if (fm_undo_name_state(gf, DND_RENAME_MAX_AGE_S) != 0
+                     && g_file_info_get_file_type(gi) != G_FILE_TYPE_SYMBOLIC_LINK)
+            {
+                guint64 shown_mtime = (guint64)fm_file_info_get_mtime(fi);
+
+                if (shown_mtime != 0
+                    && shown_mtime != g_file_info_get_attribute_uint64(gi, "time::modified"))
+                    stale = TRUE;
+                else if (g_file_info_get_file_type(gi) == G_FILE_TYPE_REGULAR
+                         && (guint64)fm_file_info_get_size(fi) != g_file_info_get_size(gi))
+                    stale = TRUE;
+            }
+            g_object_unref(gi);
+        }
+    }
+    g_object_unref(gf);
+    return stale;
+}
+
+static gboolean dnd_stale_idle(gpointer user_data)
+{
+    DndStale* d = user_data;
+
+    if (d->ctx == dnd_active)
+        dnd_cancel_stale("a dragged file is not what the view shows");
+    if (d->folder)
+    {
+        fm_folder_reload(d->folder);
+        g_object_unref(d->folder);
+    }
+    g_object_unref(d->ctx);
+    g_free(d);
+    return FALSE;
+}
+
+static void dnd_check_stale_selection(GtkWidget* w, GdkDragContext* ctx)
+{
+    GtkWidget* sv = w ? gtk_widget_get_ancestor(w, fm_standard_view_get_type()) : NULL;
+    FmFileInfoList* sel;
+    GList* l;
+    gboolean stale = FALSE;
+    int n = 0;
+
+    if (!sv)
+        return;
+    sel = fm_folder_view_dup_selected_files(FM_FOLDER_VIEW(sv));
+    if (!sel)
+        return;
+    for (l = fm_file_info_list_peek_head_link(sel); l && !stale && n < DND_CHECK_MAX;
+         l = l->next, n++)
+        stale = dnd_file_is_stale(l->data);
+    if (!stale)
+    {
+        /* remember what exactly is being dragged */
+        dnd_src_files_free();
+        fm_undo_forget_drag_sources();
+        dnd_src_files = g_ptr_array_new_with_free_func(dnd_src_file_free);
+        for (l = fm_file_info_list_peek_head_link(sel), n = 0; l && n < DND_CHECK_MAX;
+             l = l->next, n++)
+        {
+            DndSrcFile* f = g_new0(DndSrcFile, 1);
+            GFileInfo* gi;
+
+            f->file = fm_path_to_gfile(fm_file_info_get_path(l->data));
+            if (g_file_is_native(f->file)
+                && (gi = g_file_query_info(f->file, "id::file",
+                                           G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL)))
+            {
+                f->id = g_strdup(g_file_info_get_attribute_string(gi, "id::file"));
+                fm_undo_note_drag_source(f->file, f->id);
+                g_object_unref(gi);
+            }
+            g_ptr_array_add(dnd_src_files, f);
+        }
+    }
+    fm_file_info_list_unref(sel);
+    if (stale)
+    {
+        DndStale* d = g_new0(DndStale, 1);
+        FmFolder* folder = fm_folder_view_get_folder(FM_FOLDER_VIEW(sv));
+
+        d->ctx = g_object_ref(ctx);
+        d->folder = folder ? g_object_ref(folder) : NULL;
+        /* not from inside the drag-begin emission */
+        g_idle_add(dnd_stale_idle, d);
+    }
+}
+
+static void dnd_unselect_all(GtkWidget* sv)
+{
+    GtkWidget* child = GTK_IS_BIN(sv) ? gtk_bin_get_child(GTK_BIN(sv)) : NULL;
+
+    if (!child)
+        return;
+    if (GTK_IS_TREE_VIEW(child))
+        gtk_tree_selection_unselect_all(gtk_tree_view_get_selection(GTK_TREE_VIEW(child)));
+    else if (g_signal_lookup("unselect-all", G_OBJECT_TYPE(child))) /* icon views */
+        g_signal_emit_by_name(child, "unselect-all");
+}
+
+/* The drop asks for the data: is every dragged file still the one the drag
+ * started with? If not, nothing must be moved: the selection is emptied (the
+ * data is made from the selection, so it is empty then), the drag cancelled
+ * and the folder reloaded. */
+static void dnd_verify_sources(GtkWidget* w, GdkDragContext* ctx)
+{
+    GtkWidget* sv = w ? gtk_widget_get_ancestor(w, fm_standard_view_get_type()) : NULL;
+    gboolean bad = FALSE;
+    guint i;
+
+    g_debug("drag and drop: data requested, verifying %u source files",
+            dnd_src_files ? dnd_src_files->len : 0);
+    if (!dnd_src_files || !sv)
+        return;
+    for (i = 0; i < dnd_src_files->len && !bad; i++)
+    {
+        DndSrcFile* f = g_ptr_array_index(dnd_src_files, i);
+        GError* err = NULL;
+        GFileInfo* gi;
+
+        if (!g_file_is_native(f->file))
+            continue;
+        gi = g_file_query_info(f->file, "id::file", G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, &err);
+        if (!gi)
+            bad = g_error_matches(err, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+        else
+        {
+            const char* now = g_file_info_get_attribute_string(gi, "id::file");
+
+            bad = f->id && now && strcmp(f->id, now) != 0;
+            g_object_unref(gi);
+        }
+        g_clear_error(&err);
+    }
+    if (!bad)
+        return;
+    g_debug("drag and drop: a dragged file is not what it was, emptying the selection");
+    dnd_src_files_free(); /* once is enough */
+    dnd_unselect_all(sv);
+    {
+        DndStale* d = g_new0(DndStale, 1);
+        FmFolder* folder = fm_folder_view_get_folder(FM_FOLDER_VIEW(sv));
+
+        d->ctx = g_object_ref(ctx);
+        d->folder = folder ? g_object_ref(folder) : NULL;
+        g_idle_add(dnd_stale_idle, d);
+    }
+}
+
 static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
                                     const GValue* pv, gpointer data)
 {
@@ -480,6 +706,7 @@ static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
     if (dnd_active != ctx)
         dnd_active = g_object_ref(ctx);
     dnd_activity = g_get_monotonic_time();
+    dnd_check_stale_selection(g_value_get_object(&pv[0]), ctx);
     return TRUE;
 }
 
@@ -497,7 +724,10 @@ static gboolean dnd_hook_drag_data_get(GSignalInvocationHint* ihint, guint n,
                                        const GValue* pv, gpointer data)
 {
     if (dnd_active && n > 1 && g_value_get_object(&pv[1]) == dnd_active)
+    {
         dnd_activity = g_get_monotonic_time();
+        dnd_verify_sources(g_value_get_object(&pv[0]), dnd_active);
+    }
     return TRUE;
 }
 
