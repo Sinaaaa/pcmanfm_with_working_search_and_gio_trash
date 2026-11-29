@@ -29,6 +29,7 @@
 #include "app-config.h"
 #include "main-win.h"
 #include "tab-page.h"
+#include "undo.h"
 
 #include "gseal-gtk-compat.h"
 
@@ -180,6 +181,7 @@ static void fm_tab_page_class_init(FmTabPageClass *klass)
     popup_qdata = g_quark_from_static_string("tab-page::popup-filelist");
 
     dnd_install_hooks();
+    fm_undo_init(); /* watch libfm's move and trash jobs for undo */
 }
 
 /* ---- refresh view after drag-and-drop ----
@@ -1548,10 +1550,37 @@ static void on_open_folder_in_terminal(GtkAction* act, FmMainWin* win)
 }
 
 /* folder view popups */
+static void on_popup_rename_activate(GtkAction* act, gpointer data)
+{
+    FmPath* path = g_object_get_data(G_OBJECT(act), "fm-undo-rename-path");
+    GtkWindow* win = g_object_get_data(G_OBJECT(act), "fm-undo-rename-win");
+
+    if (path)
+        fm_undo_rename(win, path);
+}
+
 static void update_files_popup(FmFolderView* fv, GtkWindow* win,
                                GtkUIManager* ui, GtkActionGroup* act_grp,
                                FmFileInfoList* files)
 {
+    /* The "Rename" of the right-click menu is libfm's own; replace what it does
+       by the rename dialog that is remembered for undo (single files only). */
+    {
+        GtkAction* ra = gtk_action_group_get_action(act_grp, "Rename");
+        GList* first = files ? fm_file_info_list_peek_head_link(files) : NULL;
+
+        if (ra && first && !first->next)
+        {
+            g_signal_handlers_disconnect_matched(ra, G_SIGNAL_MATCH_ID,
+                                                 g_signal_lookup("activate", GTK_TYPE_ACTION),
+                                                 0, NULL, NULL, NULL);
+            g_object_set_data_full(G_OBJECT(ra), "fm-undo-rename-path",
+                                   fm_path_ref(fm_file_info_get_path(first->data)),
+                                   (GDestroyNotify)fm_path_unref);
+            g_object_set_data(G_OBJECT(ra), "fm-undo-rename-win", win);
+            g_signal_connect(ra, "activate", G_CALLBACK(on_popup_rename_activate), NULL);
+        }
+    }
     GList* l;
     gboolean all_native = TRUE;
 

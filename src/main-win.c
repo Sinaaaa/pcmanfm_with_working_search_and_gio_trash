@@ -37,6 +37,7 @@
 #include "main-win.h"
 #include "pref.h"
 #include "tab-page.h"
+#include "undo.h"
 #include "connect-server.h"
 
 #include "gseal-gtk-compat.h"
@@ -70,6 +71,7 @@ static void on_link(GtkAction* act, FmMainWin* win);
 static void on_copy_to(GtkAction* act, FmMainWin* win);
 static void on_move_to(GtkAction* act, FmMainWin* win);
 static void on_rename(GtkAction* act, FmMainWin* win);
+static void on_undo(GtkAction* act, FmMainWin* win);
 static void on_trash(GtkAction* act, FmMainWin* win);
 static void on_del(GtkAction* act, FmMainWin* win);
 static void on_copy_path(GtkAction* act, FmMainWin* win);
@@ -1269,7 +1271,7 @@ static void on_catfish_search(GtkAction* act, FmMainWin* win)
 static void pcmanfm_trash_files(GtkWindow* parent, FmPathList* files)
 {
     FmPathList* unsupported;
-    GList* l;
+    GList *l, *done = NULL; /* done: what was trashed, for undo */
     char* first_error = NULL;
 
     if (fm_path_list_is_empty(files))
@@ -1301,7 +1303,15 @@ static void pcmanfm_trash_files(GtkWindow* parent, FmPathList* files)
             }
             g_error_free(err);
         }
+        else
+            done = g_list_prepend(done, g_object_ref(gf));
         g_object_unref(gf);
+    }
+    if (done)
+    {
+        done = g_list_reverse(done);
+        fm_undo_record_trash(done);
+        g_list_free_full(done, g_object_unref);
     }
 
     if (first_error)
@@ -2186,10 +2196,21 @@ static void on_rename(GtkAction* act, FmMainWin* win)
     FmPathList* files = fm_folder_view_dup_selected_file_paths(win->folder_view);
     if(files)
     {
-        fm_rename_file(GTK_WINDOW(win), fm_path_list_peek_head(files));
+        /* with remembering the rename for undo */
+        fm_undo_rename(GTK_WINDOW(win), fm_path_list_peek_head(files));
         /* FIXME: is it ok to only rename the first selected file here? */
         fm_path_list_unref(files);
     }
+}
+
+static void on_undo(GtkAction* act, FmMainWin* win)
+{
+    GtkWidget* focus = gtk_window_get_focus(GTK_WINDOW(win));
+
+    /* while a name or path is being typed Ctrl+Z is not meant for the files */
+    if (focus && GTK_IS_EDITABLE(focus))
+        return;
+    fm_undo_last(GTK_WINDOW(win));
 }
 
 static void on_trash(GtkAction* act, FmMainWin* win)

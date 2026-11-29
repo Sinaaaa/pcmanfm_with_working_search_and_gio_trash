@@ -40,6 +40,8 @@ static const char main_menu_xml[] =
     "<menuitem action='Close'/>"
   "</menu>"
   "<menu action='EditMenu'>"
+    "<menuitem action='Undo'/>"
+    "<separator/>"
     "<menuitem action='Open'/>"
     "<separator/>"
     "<menuitem action='Cut'/>"
@@ -198,6 +200,7 @@ static GtkActionEntry main_win_actions[]=
         {"CloseTab", GTK_STOCK_CLOSE, N_("_Close Tab"), "<Ctrl>W", NULL, G_CALLBACK(on_close_tab)},
         {"Close", GTK_STOCK_QUIT, N_("Close _Window"), "<Ctrl>Q", NULL, G_CALLBACK(on_close_win)},
     {"EditMenu", NULL, N_("_Edit"), NULL, NULL, NULL},
+        {"Undo", GTK_STOCK_UNDO, NULL, "<Ctrl>Z", N_("Undo the last move, rename or move to trash"), G_CALLBACK(on_undo)},
         {"Open", GTK_STOCK_OPEN, NULL, "", NULL, G_CALLBACK(on_open)},
         {"Cut", GTK_STOCK_CUT, N_("C_ut"), NULL, NULL, G_CALLBACK(bounce_action)},
         {"Copy", GTK_STOCK_COPY, NULL, NULL, NULL, G_CALLBACK(bounce_action)},

@@ -13,6 +13,7 @@ pcmanfm_SOURCES = \
 	app-config.c \
 	main-win.c \
 	tab-page.c \
+	undo.c \
 	desktop.c \
 	volume-manager.c \
 	pref.c \
@@ -27,6 +28,7 @@ EXTRA_DIST= \
 	app-config.h \
 	main-win.h \
 	tab-page.h \
+	undo.h \
 	desktop.h \
 	volume-manager.h \
 	pref.h \
