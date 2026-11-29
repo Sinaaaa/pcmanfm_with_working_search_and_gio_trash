@@ -697,6 +697,124 @@ int fm_undo_name_state(GFile* file, guint seconds)
     return (as_from && as_to) ? 2 : (as_from || as_to) ? 1 : 0;
 }
 
+/* ---- select the file after it was renamed ----
+ *
+ * The view learns about the new name a moment later. So after a short wait
+ * (SELECT_AFTER_DELAY_MS) the file is selected if the view has it. If not,
+ * the folder is reloaded once, and when that is done it is tried one last
+ * time; if the file is still not there, there is nothing more to do (e.g. the
+ * name is hidden by a filter). */
+#define SELECT_AFTER_DELAY_MS 100
+#define SELECT_AFTER_GUARD_S  10  /* only so that nothing can be left behind */
+
+typedef struct
+{
+    FmFolder* folder;
+    GtkWidget* view;   /* weak pointer, NULL when gone */
+    FmPath* path;
+    gulong loaded_handler;
+    guint timeout;
+    guint idle;
+} SelectAfter;
+
+static void select_after_free(SelectAfter* d)
+{
+    if (d->loaded_handler)
+        g_signal_handler_disconnect(d->folder, d->loaded_handler);
+    if (d->timeout)
+        g_source_remove(d->timeout);
+    if (d->idle)
+        g_source_remove(d->idle);
+    if (d->view)
+        g_object_remove_weak_pointer(G_OBJECT(d->view), (gpointer*)&d->view);
+    g_object_unref(d->folder);
+    fm_path_unref(d->path);
+    g_free(d);
+}
+
+/* select the file, and say whether it is selected now */
+static gboolean select_after_try(SelectAfter* d)
+{
+    FmPathList* sel;
+    GList* l;
+    gboolean found = FALSE;
+
+    if (!d->view)
+        return TRUE; /* nothing to do any more */
+    fm_folder_view_select_file_path(FM_FOLDER_VIEW(d->view), d->path);
+    sel = fm_folder_view_dup_selected_file_paths(FM_FOLDER_VIEW(d->view));
+    if (sel)
+    {
+        for (l = fm_path_list_peek_head_link(sel); l && !found; l = l->next)
+            found = fm_path_equal(l->data, d->path);
+        fm_path_list_unref(sel);
+    }
+    return found;
+}
+
+static gboolean select_after_last_try(gpointer user_data) /* after the reload */
+{
+    SelectAfter* d = user_data;
+
+    d->idle = 0;
+    g_debug("undo: after the reload, renamed file %s", select_after_try(d) ? "selected" : "not found, giving up");
+    select_after_free(d);
+    return FALSE;
+}
+
+static void on_select_after_loaded(FmFolder* folder, gpointer user_data)
+{
+    SelectAfter* d = user_data;
+
+    if (!d->idle) /* after the view has taken the new list, too */
+        d->idle = g_idle_add(select_after_last_try, d);
+}
+
+static gboolean select_after_guard(gpointer user_data)
+{
+    SelectAfter* d = user_data;
+
+    d->timeout = 0;
+    select_after_free(d);
+    return FALSE;
+}
+
+static gboolean select_after_first_try(gpointer user_data)
+{
+    SelectAfter* d = user_data;
+
+    d->timeout = 0;
+    if (select_after_try(d))
+    {
+        select_after_free(d);
+        return FALSE;
+    }
+    /* the view does not know the file: refresh the folder, once */
+    g_debug("undo: renamed file not in the view yet, reloading the folder");
+    d->loaded_handler = g_signal_connect(d->folder, "loaded",
+                                         G_CALLBACK(on_select_after_loaded), d);
+    d->timeout = g_timeout_add_seconds(SELECT_AFTER_GUARD_S, select_after_guard, d);
+    fm_folder_reload(d->folder);
+    return FALSE;
+}
+
+static void select_after_rename(GtkWindow* parent, GFile* renamed)
+{
+    GtkWidget* focus = parent ? gtk_window_get_focus(parent) : NULL;
+    GtkWidget* sv = focus ? gtk_widget_get_ancestor(focus, fm_standard_view_get_type()) : NULL;
+    FmFolder* folder = sv ? fm_folder_view_get_folder(FM_FOLDER_VIEW(sv)) : NULL;
+    SelectAfter* d;
+
+    if (!folder)
+        return;
+    d = g_new0(SelectAfter, 1);
+    d->folder = g_object_ref(folder);
+    d->view = sv;
+    g_object_add_weak_pointer(G_OBJECT(sv), (gpointer*)&d->view);
+    d->path = fm_path_new_for_gfile(renamed);
+    d->timeout = g_timeout_add(SELECT_AFTER_DELAY_MS, select_after_first_try, d);
+}
+
 void fm_undo_rename(GtkWindow* parent, FmPath* path)
 {
     GFile* gf = fm_path_to_gfile(path);
@@ -743,6 +861,7 @@ void fm_undo_rename(GtkWindow* parent, FmPath* path)
                 g_ptr_array_add(e->from, g_object_ref(gf));
                 g_ptr_array_add(e->to, renamed);
                 history_push(e);
+                select_after_rename(parent, renamed);
             }
             else
             {
