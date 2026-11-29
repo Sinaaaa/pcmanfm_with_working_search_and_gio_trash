@@ -729,19 +729,25 @@ void fm_edit_preference( GtkWindow* parent, int page )
 #if FM_CHECK_VERSION(1, 2, 0)
         init_auto_selection_delay_scale(builder);
 #endif
-        INIT_BOOL(builder, FmConfig, confirm_del, NULL);
-        /* special handling for use_trash */
-        g_signal_connect(gtk_builder_get_object(builder, "use_trash"),
-                         "toggled", G_CALLBACK(on_use_trash_toggled),
-                         gtk_builder_get_object(builder, "vbox_trash"));
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(gtk_builder_get_object(builder, "use_trash")),
-                                     fm_config->use_trash);
+
+INIT_BOOL(builder, FmConfig, confirm_del, NULL);
+/* use_trash / confirm_trash / no_usb_trash are forced in fm_app_config_init()
+ * (see app-config.c) and deliberately not exposed in the UI */
+{
+    GtkWidget *w;
+    w = GTK_WIDGET(gtk_builder_get_object(builder, "use_trash"));
+    if (w) gtk_widget_hide(w);
+    w = GTK_WIDGET(gtk_builder_get_object(builder, "vbox_trash"));
+    if (w) gtk_widget_hide(w);
 #if FM_CHECK_VERSION(1, 0, 2)
-        INIT_BOOL_SHOW(builder, FmConfig, no_usb_trash, NULL);
+    w = GTK_WIDGET(gtk_builder_get_object(builder, "no_usb_trash"));
+    if (w) gtk_widget_hide(w);
 #endif
 #if FM_CHECK_VERSION(1, 2, 0)
-        INIT_BOOL_SHOW(builder, FmConfig, confirm_trash, NULL);
+    w = GTK_WIDGET(gtk_builder_get_object(builder, "confirm_trash"));
+    if (w) gtk_widget_hide(w);
 #endif
+}
 
 #if FM_CHECK_VERSION(1, 2, 0)
         INIT_BOOL_SHOW(builder, FmConfig, quick_exec, NULL);

@@ -481,6 +481,27 @@ static void fm_app_config_init(FmAppConfig *cfg)
 {
     /* load libfm config file */
     fm_config_load_from_file((FmConfig*)cfg, NULL);
+    
+    /* Forced preferences: not exposed in the UI anymore (see pref.c).
+     * - use_trash = FALSE:    right-click shows "Delete" instead of "Move to Trash"
+     * - confirm_del = TRUE:   still confirm permanent deletion (libfm default)
+     * - confirm_trash = FALSE: moot with use_trash off, but set for consistency
+     * - no_usb_trash = TRUE:  erase files on removable media instead of trashing
+     * - places_trash = TRUE:  keep the Trash entry in the sidebar
+     */
+    {
+        FmConfig *base = (FmConfig*)cfg;
+
+        base->use_trash = FALSE;
+        base->confirm_del = TRUE;
+#if FM_CHECK_VERSION(1, 0, 2)
+        base->no_usb_trash = TRUE;
+#endif
+#if FM_CHECK_VERSION(1, 2, 0)
+        base->confirm_trash = FALSE;
+        base->places_trash = TRUE;
+#endif
+    }
 
     cfg->bm_open_method = FM_OPEN_IN_CURRENT_TAB;
 
