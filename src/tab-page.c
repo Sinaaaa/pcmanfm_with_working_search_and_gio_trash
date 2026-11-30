@@ -1455,6 +1455,54 @@ static void zoom_global_set(FmStandardViewMode mode, guint size)
     }
 }
 
+/* Per-window icon size. Every window starts with level M (64); a size chosen
+ * with the zoom buttons is kept for that window and view mode only, so other
+ * windows (and the next launch) are not affected. The value lives in qdata of
+ * the toplevel window; a folder with preserved settings still wins over it. */
+#define ZOOM_WINDOW_DEFAULT 64 /* level M, index 1 of zoom_sizes[] in main-win.c */
+
+static const char* zoom_window_key(FmStandardViewMode mode)
+{
+    switch (mode)
+    {
+    case FM_FV_ICON_VIEW:      return "fm-win-zoom-icon";
+    case FM_FV_COMPACT_VIEW:   return "fm-win-zoom-compact";
+    case FM_FV_THUMBNAIL_VIEW: return "fm-win-zoom-thumb";
+    case FM_FV_LIST_VIEW:      return "fm-win-zoom-list";
+    default:                   return NULL;
+    }
+}
+
+static GtkWidget* zoom_window_of(FmTabPage* page)
+{
+    GtkWidget* top = gtk_widget_get_toplevel(GTK_WIDGET(page));
+
+    return (top && gtk_widget_is_toplevel(top) && GTK_IS_WINDOW(top)) ? top : NULL;
+}
+
+/* size for pages of this window in this mode; 0 if the mode has no zoom */
+static guint zoom_window_get(FmTabPage* page, FmStandardViewMode mode)
+{
+    GtkWidget* top;
+    const char* key = zoom_window_key(mode);
+    guint size;
+
+    if (!key || zoom_global_get(mode) == 0)
+        return 0;
+    top = zoom_window_of(page);
+    size = top ? GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(top), key)) : 0;
+    return size ? size : ZOOM_WINDOW_DEFAULT;
+}
+
+static void zoom_window_set(FmTabPage* page, FmStandardViewMode mode, guint size)
+{
+    GtkWidget* top = zoom_window_of(page);
+    const char* key = zoom_window_key(mode);
+
+    if (top && key)
+        g_object_set_data(G_OBJECT(top), key, GUINT_TO_POINTER(size));
+}
+
 #if FM_CHECK_VERSION(1, 2, 0)
 static gboolean zoom_folder_get(FmPath* path, guint* size)
 {
@@ -1506,7 +1554,7 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
         && zoom_folder_get(fm_folder_get_path(page->folder), &size))
         return size;
 #endif
-    return zoom_global_get(mode);
+    return zoom_window_get(page, mode);
 }
 
 /* Rebuild the view: switch to another mode and back, so that the view (with
@@ -1608,10 +1656,7 @@ void fm_tab_page_set_zoom_size(FmTabPage* page, guint size)
         ;
     else
 #endif
-    {
-        zoom_global_set(mode, size);
-        pcmanfm_save_config(FALSE);
-    }
+        zoom_window_set(page, mode, size);
     fm_tab_page_zoom_refresh(page);
 }
 
