@@ -439,7 +439,7 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
         g_object_set_data(obj, UNDO_VETO_KEY, GINT_TO_POINTER(1));
         fm_job_cancel(FM_JOB(job));
         g_idle_add(show_wrong_move_idle, g_strdup(
-            _("A drop that belonged to an earlier drag was stopped. Nothing was moved.")));
+            _("Drops past 10 seconds are rejected to avoid disastrous moves from stale drag & drop states! Nothing was moved.")));
         return TRUE;
     }
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)
@@ -973,7 +973,7 @@ void fm_undo_last(GtkWindow* parent)
     }
     if (problem)
     {
-        char* msg = g_strdup_printf(_("Failed operation, edge case happened: %s."), problem);
+        char* msg = g_strdup_printf(_("Undo rejected: %s."), problem);
 
         fm_show_error(parent, _("Undo failed"), msg);
         g_free(msg);
