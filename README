@@ -38,6 +38,6 @@ Ctrl+scroll zooming is removed, now there are 4 size options in the upper right 
 then this size selection will be remembered, alas this is also a somewhat janky tradeoff, because libfm fights back quite vigorously. Anyway I like this & that's that ^
 
 All applicable rights & credit goes to the original pcmanfm creators. (https://github.com/lxde/pcmanfm?tab=GPL-2.0-1-ov-file GPL 2 licence) 
-The odds that anyone else would have an interest in this is not very high, but just in case, this comes with no warranty,
+The odds that anyone else would have an interest in this are not very high, but just in case I have to proclaim, this fork comes with no warranty.
 I have tried to make it daily drivable & it seems that way as of writing this, but I wouldn't use the term 
 production ready for sure.
