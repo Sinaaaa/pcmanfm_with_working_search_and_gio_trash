@@ -572,14 +572,29 @@ static void on_show_history_menu(GtkMenuToolButton* btn, FmMainWin* win)
     gtk_widget_show_all( GTK_WIDGET(menu) );
 }
 
+/* Side pane width is kept per window (stored +1 so that 0 means "not set"):
+ * every new window starts with the default width, and a width chosen in one
+ * window is neither saved nor applied to other windows. */
+#define SPLITTER_POS_DEFAULT 150
+#define SPLITTER_POS_KEY "fm-win-splitter-pos"
+
+static gint win_get_splitter_pos(FmMainWin* win)
+{
+    gint v = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(win), SPLITTER_POS_KEY));
+
+    return v > 0 ? v - 1 : SPLITTER_POS_DEFAULT;
+}
+
 static void on_tab_page_splitter_pos_changed(GtkPaned* paned, GParamSpec* ps, FmMainWin* win)
 {
     GList *children, *child;
+    gint pos;
+
     if(paned != (GtkPaned*)win->current_page)
         return;
 
-    app_config->splitter_pos = gtk_paned_get_position(paned);
-    pcmanfm_save_config(FALSE);
+    pos = gtk_paned_get_position(paned);
+    g_object_set_data(G_OBJECT(win), SPLITTER_POS_KEY, GINT_TO_POINTER(pos + 1));
 
     /* apply the pos to all other pages as well */
     /* TODO: maybe we should allow different splitter pos for different pages later? */
@@ -588,7 +603,7 @@ static void on_tab_page_splitter_pos_changed(GtkPaned* paned, GParamSpec* ps, Fm
     {
         FmTabPage* page = FM_TAB_PAGE(child->data);
         if((GtkPaned*)page != paned)
-            gtk_paned_set_position(GTK_PANED(page), app_config->splitter_pos);
+            gtk_paned_set_position(GTK_PANED(page), pos);
     }
     g_list_free(children);
 }
@@ -2116,7 +2131,7 @@ gint fm_main_win_add_tab(FmMainWin* win, FmPath* path)
     FmFolderView* folder_view = fm_tab_page_get_folder_view(page);
     gint ret;
 
-    gtk_paned_set_position(GTK_PANED(page), app_config->splitter_pos);
+    gtk_paned_set_position(GTK_PANED(page), win_get_splitter_pos(win));
 
     g_signal_connect(folder_view, "key-press-event", G_CALLBACK(on_view_key_press_event), win);
 
