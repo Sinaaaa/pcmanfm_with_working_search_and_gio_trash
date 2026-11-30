@@ -1026,6 +1026,9 @@ static void fm_main_win_init(FmMainWin *win)
             GtkToolItem* btn = gtk_radio_tool_button_new(group);
 
             group = gtk_radio_tool_button_get_group(GTK_RADIO_TOOL_BUTTON(btn));
+            
+            gtk_tool_button_set_label(GTK_TOOL_BUTTON(btn), labels[i]);
+            
             gtk_tool_button_set_icon_widget(GTK_TOOL_BUTTON(btn), gtk_label_new(labels[i]));
             gtk_tool_item_set_tooltip_text(btn, i == 0 ? _("Small icons") :
                                                 i == 1 ? _("Medium icons") :
