@@ -22,6 +22,9 @@ Wayland:
 
 Fixed -or at least largely mitigated- drag and drop breaking pcmanfm. (this happens with vanilla pcmanfm on wayland)
 
+On Wayland if you move a file & the target already exists -both the original & my forked- pcmanfm will open two! popups simultanously. I have no plans to fix this currently, but from now on when I see people in linuxquestions recommending 
+pcmanfm I may tell them about them having to add WM rules to deal with this. The issue with the simul popups is that their order comes in randomly,
+so the situation in which the one you want to actually click is under the one you shouldn't click is very plausible. 
 
 Opinionated changes:
 
