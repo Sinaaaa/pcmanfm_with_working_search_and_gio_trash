@@ -1555,7 +1555,8 @@ static char* regex_literal(const char* word)
     return g_string_free(out, FALSE);
 }
 
-static FmPath* build_search_path(FmPath* dir, const char* query, gboolean recursive)
+static FmPath* build_search_path(FmPath* dir, const char* query, gboolean recursive,
+                                 gboolean exclude_folders)
 {
     GString* regex = g_string_new("(?i)^");
     char** words = g_strsplit_set(query, " \t\r\n", -1);
@@ -1583,10 +1584,17 @@ static FmPath* build_search_path(FmPath* dir, const char* query, gboolean recurs
         esc_dir = g_uri_escape_string(dir_str, "/", FALSE);
         esc_regex = g_uri_escape_string(regex->str, NULL, FALSE);
         /* hidden files and folders are always searched too */
-        uri = g_strdup_printf("search://%s%s?recursive=%d&show_hidden=1&name_regex=%s",
+        /* libfm's search never lets a folder match once a size limit is set,
+           yet it still descends into it. A max_size no file can exceed
+           therefore excludes folders from the results only (and, unlike
+           min_size=1, keeps empty files). It also avoids libfm not searching
+           inside a folder whose own name matched. */
+        uri = g_strdup_printf("search://%s%s?recursive=%d&show_hidden=1%s&name_regex=%s",
                               esc_dir,
                               g_str_has_suffix(esc_dir, "/") ? "" : "/",
-                              recursive ? 1 : 0, esc_regex);
+                              recursive ? 1 : 0,
+                              exclude_folders ? "&max_size=9223372036854775807" : "",
+                              esc_regex);
         g_debug("search URI: %s", uri);
         result = fm_path_new_for_uri(uri);
         g_free(uri);
@@ -1620,9 +1628,10 @@ static char* format_search_tab_title(const char* query)
 }
 
 /* returns FALSE if cancelled or nothing was entered */
-static gboolean ask_search_options(FmMainWin* win, char** query, gboolean* recursive)
+static gboolean ask_search_options(FmMainWin* win, char** query, gboolean* recursive,
+                                   gboolean* exclude_folders)
 {
-    GtkWidget *dialog, *vbox, *label, *entry, *sub_check;
+    GtkWidget *dialog, *vbox, *label, *entry, *sub_check, *excl_check;
     gboolean ok = FALSE;
 
     dialog = gtk_dialog_new_with_buttons(_("Find Files"), GTK_WINDOW(win),
@@ -1655,6 +1664,10 @@ static gboolean ask_search_options(FmMainWin* win, char** query, gboolean* recur
     sub_check = gtk_check_button_new_with_label(_("search in subfolders"));
     gtk_box_pack_start(GTK_BOX(vbox), sub_check, FALSE, FALSE, 0);
 
+    excl_check = gtk_check_button_new_with_label(_("exclude folders"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(excl_check), TRUE);
+    gtk_box_pack_start(GTK_BOX(vbox), excl_check, FALSE, FALSE, 0);
+
     gtk_widget_show_all(dialog);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK)
     {
@@ -1665,6 +1678,7 @@ static gboolean ask_search_options(FmMainWin* win, char** query, gboolean* recur
         {
             *query = stripped;
             *recursive = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(sub_check));
+            *exclude_folders = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(excl_check));
             ok = TRUE;
         }
         else
@@ -1781,7 +1795,7 @@ static void on_search(GtkAction* act, FmMainWin* win)
     FmPath* search;
     char* query = NULL;
     char* title;
-    gboolean recursive;
+    gboolean recursive, exclude_folders;
     gint idx;
 
     if (!win->current_page)
@@ -1793,10 +1807,10 @@ static void on_search(GtkAction* act, FmMainWin* win)
                       _("Searching is only possible in local folders."));
         return;
     }
-    if (!ask_search_options(win, &query, &recursive))
+    if (!ask_search_options(win, &query, &recursive, &exclude_folders))
         return;
 
-    search = build_search_path(cwd, query, recursive);
+    search = build_search_path(cwd, query, recursive, exclude_folders);
     title = format_search_tab_title(query);
     g_free(query);
     if (search)
