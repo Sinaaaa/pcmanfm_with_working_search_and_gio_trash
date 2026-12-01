@@ -1661,10 +1661,10 @@ static gboolean ask_search_options(FmMainWin* win, char** query, gboolean* recur
     gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
     gtk_box_pack_start(GTK_BOX(vbox), entry, FALSE, FALSE, 0);
 
-    sub_check = gtk_check_button_new_with_label(_("search in subfolders"));
+    sub_check = gtk_check_button_new_with_label(_("Search in subfolders"));
     gtk_box_pack_start(GTK_BOX(vbox), sub_check, FALSE, FALSE, 0);
 
-    excl_check = gtk_check_button_new_with_label(_("exclude folders"));
+    excl_check = gtk_check_button_new_with_label(_("Exclude folders from results"));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(excl_check), TRUE);
     gtk_box_pack_start(GTK_BOX(vbox), excl_check, FALSE, FALSE, 0);
 
