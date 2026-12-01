@@ -439,7 +439,7 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
         g_object_set_data(obj, UNDO_VETO_KEY, GINT_TO_POINTER(1));
         fm_job_cancel(FM_JOB(job));
         g_idle_add(show_wrong_move_idle, g_strdup(
-            _("Drops past 10 seconds are rejected to avoid disastrous moves from stale drag & drop states! Nothing was moved.")));
+            _("Drops past 5 seconds are rejected to avoid disastrous moves from stale drag & drop states! Nothing was moved.")));
         return TRUE;
     }
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)

@@ -707,7 +707,7 @@ static void dnd_verify_sources(GtkWidget* w, GdkDragContext* ctx)
 
 /* A drag older than this is taken as dead: a drop that comes after it is
  * stopped (see undo.c, "stale drop"). */
-#define DND_MAX_AGE_S 10
+#define DND_MAX_AGE_S 5 /* surely 5s is enough to finish a drop, we need this guard for sure*/
 static gint64 dnd_begin_time = 0;
 
 static gboolean dnd_is_active(void)
