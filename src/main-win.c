@@ -30,6 +30,9 @@
 #include <unistd.h> /* for get euid */
 #include <sys/types.h>
 #include <ctype.h>
+#include <string.h>
+#include <errno.h>
+#include <glib/gstdio.h>
 
 #include "pcmanfm.h"
 
@@ -119,6 +122,7 @@ static void on_key_nav_list(GtkAction* act, FmMainWin* win);
 static void on_open_in_terminal(GtkAction* act, FmMainWin* win);
 /*static void on_open_as_root(GtkAction* act, FmMainWin* win);*/
 static void on_catfish_search(GtkAction* act, FmMainWin* win);
+static void on_extract_to_subfolder(GtkAction* act, FmMainWin* win);
 #if FM_CHECK_VERSION(1, 0, 2)
 static void on_search(GtkAction* act, FmMainWin* win);
 #endif
@@ -343,6 +347,32 @@ static void on_folder_view_sort_changed(FmFolderView* fv, FmMainWin* win)
     update_sort_menu(win);
 }
 
+/* ---- Tools: extract archive(s) into a new subfolder named after the archive ---- */
+
+static gboolean is_extractable_archive(FmArchiver *archiver, FmFileInfo *fi)
+{
+    FmMimeType *mime;
+
+    if (fm_file_info_is_dir(fi))
+        return FALSE;
+    mime = fm_file_info_get_mime_type(fi);
+    return mime && fm_archiver_is_mime_type_supported(archiver,
+                                                      fm_mime_type_get_type(mime));
+}
+
+/* "catdog.zip" -> "catdog", "catdog.tar.gz" -> "catdog", "catdog" -> "catdog" */
+static char *archive_base_name(const char *name)
+{
+    char *base = g_strdup(name);
+    char *dot = strstr(base, ".tar");
+
+    if (dot && dot != base && (dot[4] == '\0' || dot[4] == '.'))
+        *dot = '\0';
+    else if ((dot = strrchr(base, '.')) && dot != base)
+        *dot = '\0';
+    return base;
+}
+
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* win)
 {
     GtkAction* act;
@@ -386,6 +416,27 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* 
         fm_file_info_list_unref(files);
     }
     act = gtk_ui_manager_get_action(win->ui, "/menubar/EditMenu/Rename");
+    gtk_action_set_sensitive(act, has_selected);
+    /* 'Extract to New Subfolder': enabled if any selected file is an archive
+       that the configured archiver can handle */
+    has_selected = FALSE;
+    if (n_sel > 0)
+    {
+        FmArchiver *archiver = fm_archiver_get_default();
+        FmFileInfoList *files = fm_folder_view_dup_selected_files(fv);
+        GList *l;
+
+        if (archiver && files)
+            for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
+                if (is_extractable_archive(archiver, FM_FILE_INFO(l->data)))
+                {
+                    has_selected = TRUE;
+                    break;
+                }
+        if (files)
+            fm_file_info_list_unref(files);
+    }
+    act = gtk_ui_manager_get_action(win->ui, "/menubar/ToolMenu/ExtractToSubfolder");
     gtk_action_set_sensitive(act, has_selected);
 }
 
@@ -1313,6 +1364,96 @@ static void on_catfish_search(GtkAction* act, FmMainWin* win)
     }
     g_free(path_arg);
     g_free(dir);
+}
+
+static void on_extract_to_subfolder(GtkAction* act, FmMainWin* win)
+{
+    FmArchiver *archiver = fm_archiver_get_default();
+    FmFileInfoList *files;
+    GList *l;
+    GAppLaunchContext *ctx;
+    char *first_error = NULL;
+    gboolean any = FALSE;
+
+    if (!archiver || !win->folder_view)
+        return;
+    files = fm_folder_view_dup_selected_files(win->folder_view);
+    if (!files)
+        return;
+    ctx = G_APP_LAUNCH_CONTEXT(gdk_display_get_app_launch_context(
+                gtk_widget_get_display(GTK_WIDGET(win))));
+
+    for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
+    {
+        FmFileInfo *fi = FM_FILE_INFO(l->data);
+        FmPath *path = fm_file_info_get_path(fi);
+        FmPath *parent = fm_path_get_parent(path);
+        char *parent_str, *name, *base, *dest_str = NULL;
+        FmPathList *list;
+        FmPath *dest;
+        int n;
+
+        if (!parent || !fm_path_is_native(path) || !is_extractable_archive(archiver, fi))
+            continue;
+
+        /* find a destination folder name that doesn't exist yet:
+           catdog, catdog (2), catdog (3), ... */
+        parent_str = fm_path_to_str(parent);
+        name = fm_path_display_basename(path);
+        base = archive_base_name(name);
+        if (!base[0]) /* name was something like ".zip" */
+        {
+            g_free(base);
+            base = g_strdup(name);
+        }
+        for (n = 1; ; n++)
+        {
+            g_free(dest_str);
+            if (n == 1)
+                dest_str = g_build_filename(parent_str, base, NULL);
+            else
+            {
+                char *numbered = g_strdup_printf("%s (%d)", base, n);
+                dest_str = g_build_filename(parent_str, numbered, NULL);
+                g_free(numbered);
+            }
+            if (!g_file_test(dest_str, G_FILE_TEST_EXISTS))
+                break;
+        }
+
+        if (g_mkdir_with_parents(dest_str, 0755) != 0)
+        {
+            if (!first_error)
+                first_error = g_strdup_printf(_("Cannot create folder '%s': %s"),
+                                              dest_str, g_strerror(errno));
+        }
+        else
+        {
+            dest = fm_path_new_for_str(dest_str);
+            list = fm_path_list_new();
+            fm_path_list_push_tail(list, path);
+            /* the return value is not reliable (extraction can succeed
+               while FALSE is returned), so it is deliberately ignored */
+            fm_archiver_extract_archives_to(archiver, ctx, list, dest);
+            any = TRUE;
+            fm_path_list_unref(list);
+            fm_path_unref(dest);
+        }
+        g_free(dest_str);
+        g_free(base);
+        g_free(name);
+        g_free(parent_str);
+    }
+    fm_file_info_list_unref(files);
+    g_object_unref(ctx);
+
+    if (first_error)
+    {
+        fm_show_error(GTK_WINDOW(win), NULL, first_error);
+        g_free(first_error);
+    }
+    else if (!any)
+        fm_show_error(GTK_WINDOW(win), NULL, _("No supported archive is selected."));
 }
 
 /* ---- Trash: go through GIO (same as `gio trash`) instead of libfm's job ---- */

@@ -155,6 +155,7 @@ static const char main_menu_xml[] =
   "</menu>"
   "<menu action='ToolMenu'>"
     "<menuitem action='Term'/>"
+    "<menuitem action='ExtractToSubfolder'/>"
     "<menuitem action='Catfish'/>"
 #if FM_CHECK_VERSION(1, 0, 2)
     "<menuitem action='Search'/>"
@@ -253,6 +254,7 @@ static GtkActionEntry main_win_actions[]=
         {"AddBookmark", GTK_STOCK_ADD, N_("_Add to Bookmarks..."), "<Ctrl>D", N_("Add current folder to bookmarks list"), G_CALLBACK(on_add_bookmark)},
     {"ToolMenu", NULL, N_("Too_ls"), NULL, NULL, NULL},
         {"Term", "utilities-terminal", N_("Open Current Folder in _Terminal"), "F4", NULL, G_CALLBACK(on_open_in_terminal)},
+        {"ExtractToSubfolder", NULL, N_("E_xtract to New Subfolder"), NULL, N_("Extract selected archives into a new folder named after each archive"), G_CALLBACK(on_extract_to_subfolder)},
         {"Catfish", GTK_STOCK_FIND, N_("_Catfish Search..."), "<Ctrl>F", N_("Search with Catfish"), G_CALLBACK(on_catfish_search)},
 #if FM_CHECK_VERSION(1, 0, 2)
         {"Search", GTK_STOCK_FIND, N_("Fin_d Files..."), "<Ctrl>J", N_("Search file names for all entered words"), G_CALLBACK(on_search)},
