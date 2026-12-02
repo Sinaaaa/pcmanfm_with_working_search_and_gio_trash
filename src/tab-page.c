@@ -935,6 +935,84 @@ static int dnd_state(void)
     return 1;
 }
 
+/* ---- what a drag offers to other applications ----
+ *
+ * libfm (FmDndSrc) sets up the drag source with the URI list, the same list
+ * again as several kinds of text, its private pointer target and the actions
+ * move, copy, link and ask. Signal does not accept a drag that also offers
+ * the text targets (it does accept it from Thunar, which offers only the URI
+ * list), so the text targets (text/plain, UTF8_STRING ...) are not offered.
+ * The cost: dropping files on a text field no longer pastes their paths.
+ * From the environment:
+ *   PCMANFM_DND_TEXT=1       offer the text targets again
+ * and, for experiments only:
+ *   PCMANFM_DND_NOFMLIST=1   don't offer libfm's private target (application/x-fmlist-ptr);
+ *                            pcmanfm's own drops then go through the URI list
+ *   PCMANFM_DND_ACTIONS=copy | copymove | move   offer only these actions */
+static gboolean dnd_env_flag(const char* name)
+{
+    const char* e = g_getenv(name);
+
+    return e && e[0] && e[0] != '0';
+}
+
+static void dnd_tweak_source(GtkWidget* w)
+{
+    static int parsed = 0;
+    static gboolean notext, nofmlist;
+    static GdkDragAction actions;
+    GtkTargetList* tl;
+    GtkTargetEntry* table;
+    gint i, n_table = 0;
+
+    if (!parsed)
+    {
+        const char* a = g_getenv("PCMANFM_DND_ACTIONS");
+
+        parsed = 1;
+        notext = !dnd_env_flag("PCMANFM_DND_TEXT");
+        nofmlist = dnd_env_flag("PCMANFM_DND_NOFMLIST");
+        actions = 0;
+        if (a && strcmp(a, "copy") == 0)
+            actions = GDK_ACTION_COPY;
+        else if (a && strcmp(a, "move") == 0)
+            actions = GDK_ACTION_MOVE;
+        else if (a && strcmp(a, "copymove") == 0)
+            actions = GDK_ACTION_COPY | GDK_ACTION_MOVE;
+    }
+    if ((!notext && !nofmlist && !actions) || !GTK_IS_WIDGET(w)
+        || g_object_get_data(G_OBJECT(w), "fm-dnd-tweaked"))
+        return;
+    tl = gtk_drag_source_get_target_list(w); /* NULL: not a drag source */
+    if (!tl)
+        return;
+    g_object_set_data(G_OBJECT(w), "fm-dnd-tweaked", GINT_TO_POINTER(1));
+    /* GtkTargetList is opaque in GTK 3: get its entries as a table */
+    table = gtk_target_table_new_from_list(tl, &n_table);
+    for (i = 0; i < n_table; i++)
+    {
+        const char* name = table[i].target;
+
+        if ((notext && (g_str_has_prefix(name, "text/plain")
+                        || strcmp(name, "UTF8_STRING") == 0
+                        || strcmp(name, "COMPOUND_TEXT") == 0
+                        || strcmp(name, "TEXT") == 0
+                        || strcmp(name, "STRING") == 0))
+            || (nofmlist && strcmp(name, "application/x-fmlist-ptr") == 0))
+            gtk_target_list_remove(tl, gdk_atom_intern(name, FALSE));
+    }
+    gtk_target_table_free(table, n_table);
+    if (actions)
+    {
+        gtk_target_list_ref(tl);
+        gtk_drag_source_set(w, GDK_BUTTON1_MASK, NULL, 0, actions);
+        gtk_drag_source_set_target_list(w, tl);
+        gtk_target_list_unref(tl);
+    }
+    DND_LOG("changed what %s %p offers (no text: %d, no fmlist: %d, actions: %d)",
+            G_OBJECT_TYPE_NAME(w), (void*)w, notext, nofmlist, (int)actions);
+}
+
 static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
                                     const GValue* pv, gpointer data)
 {
@@ -957,6 +1035,21 @@ static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
         dnd_ctx_connect(ctx);
         DND_LOG("drag-begin: ctx %p (%s) from %s %p", (void*)ctx, G_OBJECT_TYPE_NAME(ctx),
                 w ? G_OBJECT_TYPE_NAME(w) : "?", (void*)w);
+        {
+            GList *tl = gdk_drag_context_list_targets(ctx), *l;
+            GString* names = g_string_new(NULL);
+
+            for (l = tl; l; l = l->next)
+            {
+                char* name = gdk_atom_name(GDK_POINTER_TO_ATOM(l->data));
+
+                g_string_append_printf(names, "%s%s", names->len ? ", " : "", name ? name : "?");
+                g_free(name);
+            }
+            DND_LOG("  offers targets: %s; source actions: %d (1 default, 2 copy, 4 move, 8 link, 32 ask)",
+                    names->str, (int)gdk_drag_context_get_actions(ctx));
+            g_string_free(names, TRUE);
+        }
     }
     dnd_activity = g_get_monotonic_time();
     dnd_check_stale_selection(w, ctx);
@@ -1006,6 +1099,15 @@ static gboolean dnd_hook_drag_data_get(GSignalInvocationHint* ihint, guint n,
 {
     if (dnd_active && n > 1 && g_value_get_object(&pv[1]) == dnd_active)
     {
+        GtkSelectionData* sd = n > 2 ? g_value_get_boxed(&pv[2]) : NULL;
+
+        if (sd)
+        {
+            char* name = gdk_atom_name(gtk_selection_data_get_target(sd));
+
+            DND_LOG("drag-data-get: the receiver asks for target \"%s\"", name ? name : "?");
+            g_free(name);
+        }
         dnd_activity = g_get_monotonic_time();
         dnd_verify_sources(g_value_get_object(&pv[0]), dnd_active);
     }
@@ -1033,6 +1135,8 @@ static gboolean dnd_hook_button_press(GSignalInvocationHint* ihint, guint n,
 {
     GdkEvent* ev = n > 1 ? g_value_get_boxed(&pv[1]) : NULL;
 
+    if (ev && ev->type == GDK_BUTTON_PRESS && n > 0)
+        dnd_tweak_source(g_value_get_object(&pv[0])); /* before a drag can begin */
     if (!dnd_active || !ev || ev->type != GDK_BUTTON_PRESS)
         return TRUE;
     /* no button press can reach a widget during a real drag */
