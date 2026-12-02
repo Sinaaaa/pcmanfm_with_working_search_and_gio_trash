@@ -267,6 +267,10 @@ void fm_undo_record_trash(GList* gfiles)
  * files-dropped hook can't stop it, so it only notes the time, and the job
  * that follows at once is cancelled (or, if it got to run, moved back). */
 gboolean fm_tab_page_drag_active(void); /* tab-page.c */
+int fm_tab_page_drag_state(void);     /* tab-page.c: 0 none, 1 open, 2 too old */
+int fm_tab_page_drag_max_age(void);   /* tab-page.c, seconds */
+static gboolean stale_too_old = FALSE; /* why the pending stale drop is one */
+void fm_dnd_log(const char* fmt, ...) G_GNUC_PRINTF(1, 2); /* tab-page.c, stderr */
 static gint64 stale_drop_time = 0;
 #define STALE_DROP_WINDOW_S 5
 
@@ -431,22 +435,24 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
     if (!obj || !FM_IS_FILE_OPS_JOB(obj))
         return TRUE;
     job = FM_FILE_OPS_JOB(obj);
-    g_debug("undo: 'prepared' seen, job type %d, dragged sources known: %s",
+    fm_dnd_log("undo: 'prepared' seen, job type %d, dragged sources known: %s",
             (int)job->type, drag_srcs ? "yes" : "no");
     if (stale_drop_pending() && (job->type == FM_FILE_OP_MOVE || job->type == FM_FILE_OP_COPY))
     {
         stale_drop_time = 0;
         g_object_set_data(obj, UNDO_VETO_KEY, GINT_TO_POINTER(1));
         fm_job_cancel(FM_JOB(job));
-        g_idle_add(show_wrong_move_idle, g_strdup(
-            _("Drops past 5 seconds are rejected to avoid disastrous moves from stale drag & drop states! Nothing was moved.")));
+        g_idle_add(show_wrong_move_idle, stale_too_old
+            ? g_strdup_printf(_("Drops later than %d seconds after the drag began are rejected to avoid wrong moves from stale drag & drop states. Nothing was moved."),
+                              fm_tab_page_drag_max_age())
+            : g_strdup(_("This drop does not belong to a drag that is open (stale drag & drop state), so it was rejected to avoid a wrong move. Nothing was moved.")));
         return TRUE;
     }
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)
         || !job->srcs || !drag_srcs
         || g_get_monotonic_time() - drag_srcs_time > 300 * G_USEC_PER_SEC)
         return TRUE;
-    g_debug("undo: job prepared, checking its sources against the dragged files");
+    fm_dnd_log("undo: job prepared, checking its sources against the dragged files");
     for (l = fm_path_list_peek_head_link(job->srcs); l; l = l->next)
     {
         GFile* from = fm_path_to_gfile(FM_PATH(l->data));
@@ -466,7 +472,7 @@ static gboolean hook_job_prepared(GSignalInvocationHint* ihint, guint n, const G
         {
             char* name = g_file_get_basename(from);
 
-            g_debug("undo: source %s is not the file that was dragged, cancelling the job", key);
+            fm_dnd_log("undo: source %s is not the file that was dragged, cancelling the job", key);
             g_object_set_data(obj, UNDO_VETO_KEY, GINT_TO_POINTER(1));
             fm_job_cancel(FM_JOB(job));
             g_idle_add(show_wrong_move_idle, g_strdup_printf(
@@ -524,6 +530,111 @@ static GFile* find_file_by_id(GFile* gone, const char* id)
     return found;
 }
 
+/* log what libfm's list holds and what was really dragged (first few of each) */
+static void log_drop_lists(FmPathList* files, guint action)
+{
+    GList* l;
+    GHashTableIter it;
+    gpointer key;
+    int i = 0;
+
+    fm_dnd_log("undo:   libfm's list: %u file(s), action %u; the open drag has %u file(s)",
+               fm_path_list_get_length(files), action,
+               drag_srcs ? g_hash_table_size(drag_srcs) : 0);
+    for (l = fm_path_list_peek_head_link(files); l && i < 4; l = l->next, i++)
+    {
+        char* uri = fm_path_to_uri(FM_PATH(l->data));
+
+        fm_dnd_log("undo:   libfm's list [%d]: %s", i, uri);
+        g_free(uri);
+    }
+    i = 0;
+    if (drag_srcs)
+    {
+        g_hash_table_iter_init(&it, drag_srcs);
+        while (i < 4 && g_hash_table_iter_next(&it, &key, NULL))
+            fm_dnd_log("undo:   dragged [%d]: %s", i++, (const char*)key);
+    }
+}
+
+/* libfm's drop target handed us a list that is not what was dragged (it kept
+ * the one of an earlier drag, see the notes above). The drag is open and we
+ * know exactly what the user picked up, so put those files into the list: the
+ * hook runs before libfm acts on it, and libfm uses this very list. */
+static void rebuild_drop_list(FmPathList* files)
+{
+    GHashTableIter it;
+    gpointer key;
+
+    fm_list_clear((FmList*)files);
+    g_hash_table_iter_init(&it, drag_srcs);
+    while (g_hash_table_iter_next(&it, &key, NULL))
+    {
+        FmPath* p = fm_path_new_for_uri((const char*)key);
+
+        fm_list_push_tail((FmList*)files, p); /* takes its own reference */
+        fm_path_unref(p);
+    }
+}
+
+/* The action (copy or move) was chosen while the pointer hovered over the
+ * target, from the same stale list, e.g. "copy" because the stale file was on
+ * another filesystem than the target. Once the list has been replaced the
+ * "automatic" choice has to be made again for the real files, the way libfm
+ * does it: same filesystem as the target = move, else copy. Anything that was
+ * not decided by "automatic" (a modifier key, the configured default, trash,
+ * "ask") is left alone. */
+static void fix_drop_action(const GValue* pv, guint n, FmPathList* files)
+{
+    FmDndDest* dd = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+    guint action = n > 3 ? g_value_get_uint(&pv[3]) : 0;
+    FmFileInfo* dest;
+    FmPath *dpath, *src;
+    GdkKeymap* keymap;
+    GFile* gf;
+    GFileInfo* gi;
+    guint32 src_dev;
+    guint want;
+
+    if (!dd || !FM_IS_DND_DEST(dd) || (action != GDK_ACTION_COPY && action != GDK_ACTION_MOVE))
+        return;
+    if (fm_config->drop_default_action != FM_DND_DEST_DROP_AUTO)
+    {
+        fm_dnd_log("undo:   action %u kept: the default action is configured", action);
+        return;
+    }
+    dest = fm_dnd_dest_get_dest_file(dd);
+    src = fm_path_list_peek_head(files);
+    dpath = dest ? fm_file_info_get_path(dest) : NULL;
+    if (!dpath || !src || !fm_path_is_native(dpath) || !fm_path_is_native(src)
+        || fm_path_is_trash(dpath) || fm_path_is_trash(src)
+        || (fm_config->smart_desktop_autodrop && fm_path_equal(dpath, fm_path_get_desktop())))
+    {
+        fm_dnd_log("undo:   action %u kept: special target or non-local files", action);
+        return;
+    }
+    keymap = gdk_keymap_get_for_display(gdk_display_get_default());
+    if (keymap && (gdk_keymap_get_modifier_state(keymap) & gtk_accelerator_get_default_mod_mask()))
+    {
+        fm_dnd_log("undo:   action %u kept: a modifier key is held", action);
+        return;
+    }
+    gf = fm_path_to_gfile(src);
+    gi = g_file_query_info(gf, G_FILE_ATTRIBUTE_UNIX_DEVICE,
+                           G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    g_object_unref(gf);
+    if (!gi)
+        return;
+    src_dev = g_file_info_get_attribute_uint32(gi, G_FILE_ATTRIBUTE_UNIX_DEVICE);
+    g_object_unref(gi);
+    want = (src_dev && src_dev == fm_file_info_get_dev(dest)) ? GDK_ACTION_MOVE : GDK_ACTION_COPY;
+    fm_dnd_log("undo:   action was %u (from the stale list); the real files are on device %u, "
+               "the target on %u: action is now %u", action, (unsigned)src_dev,
+               (unsigned)fm_file_info_get_dev(dest), want);
+    if (want != action)
+        g_value_set_uint((GValue*)&pv[3], want); /* libfm's handler reads this very value */
+}
+
 static gboolean hook_files_dropped(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
 {
     FmPathList* files = n > 5 ? g_value_get_pointer(&pv[5]) : NULL;
@@ -532,27 +643,46 @@ static gboolean hook_files_dropped(GSignalInvocationHint* ihint, guint n, const 
     guint info_type = n > 4 ? g_value_get_uint(&pv[4]) : 0;
     gboolean fresh = drag_srcs && g_get_monotonic_time() - drag_srcs_time <= 300 * G_USEC_PER_SEC;
 
-    g_debug("undo: files-dropped seen (%u values), info type %u, dragged sources known: %s, drag open: %s",
+    fm_dnd_log("undo: files-dropped seen (%u values), info type %u, dragged sources known: %s, drag open: %s",
             n, info_type, fresh ? "yes" : "no", fm_tab_page_drag_active() ? "yes" : "no");
     stale_drop_time = 0;
     if (!files)
         return TRUE;
     if (info_type == FM_DND_DEST_TARGET_FM_LIST) /* files of ours */
     {
-        gboolean stale = !fm_tab_page_drag_active();
+        gboolean open = fm_tab_page_drag_active();
+        gboolean stale = !open;
+        gboolean mismatch = FALSE;
 
-        for (l = fm_path_list_peek_head_link(files); l && !stale && fresh; l = l->next)
+        log_drop_lists(files, n > 3 ? g_value_get_uint(&pv[3]) : 0);
+        if (fresh && open)
         {
-            GFile* gf = fm_path_to_gfile(l->data);
-            char* uri = g_file_get_uri(gf);
+            mismatch = fm_path_list_get_length(files) != g_hash_table_size(drag_srcs);
+            for (l = fm_path_list_peek_head_link(files); l && !mismatch; l = l->next)
+            {
+                GFile* gf = fm_path_to_gfile(l->data);
+                char* uri = g_file_get_uri(gf);
 
-            stale = !g_hash_table_contains(drag_srcs, uri); /* not what was dragged */
-            g_free(uri);
-            g_object_unref(gf);
+                mismatch = !g_hash_table_contains(drag_srcs, uri); /* not what was dragged */
+                g_free(uri);
+                g_object_unref(gf);
+            }
+            if (mismatch && g_hash_table_size(drag_srcs) > 0)
+            {
+                fm_dnd_log("undo: libfm's list is NOT what is being dragged (stale cache in its "
+                           "drop target): replacing it with the dragged files");
+                rebuild_drop_list(files);
+                fix_drop_action(pv, n, files);
+                mismatch = FALSE;
+            }
+            else if (mismatch)
+                stale = TRUE; /* nothing known to put in its place */
         }
         if (stale)
         {
-            g_debug("undo: this drop does not belong to an open drag, it will be stopped");
+            stale_too_old = fm_tab_page_drag_state() == 2;
+            fm_dnd_log("undo: this drop will be stopped (%s)",
+                       stale_too_old ? "the drag took too long" : "it does not belong to an open drag");
             stale_drop_time = g_get_monotonic_time();
             return TRUE;
         }
@@ -580,14 +710,14 @@ static gboolean hook_files_dropped(GSignalInvocationHint* ihint, guint n, const 
                 {
                     char* uri = g_file_get_uri(found);
 
-                    g_debug("undo: dropped %s is not the dragged file, using %s instead", key, uri);
+                    fm_dnd_log("undo: dropped %s is not the dragged file, using %s instead", key, uri);
                     g_free(uri);
                     l->data = fm_path_new_for_gfile(found);
                     fm_path_unref(p);
                     g_object_unref(found);
                 }
                 else
-                    g_debug("undo: dropped %s is not the dragged file and that is not in its folder", key);
+                    fm_dnd_log("undo: dropped %s is not the dragged file and that is not in its folder", key);
             }
             if (gi)
                 g_object_unref(gi);
@@ -607,7 +737,7 @@ static gboolean hook_job_finished(GSignalInvocationHint* ihint, guint n, const G
     if (!obj || !FM_IS_FILE_OPS_JOB(obj) || g_object_get_data(obj, UNDO_VETO_KEY))
         return TRUE;
     job = FM_FILE_OPS_JOB(obj);
-    g_debug("undo: job finished, type %d", (int)job->type);
+    fm_dnd_log("undo: job finished, type %d", (int)job->type);
     if ((job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_TRASH)
         || !job->srcs || fm_path_list_is_empty(job->srcs))
         return TRUE;
@@ -652,11 +782,11 @@ void fm_undo_init(void)
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_flag, NULL, NULL);
     id = lookup_signal("files-dropped", fm_dnd_dest_get_type());
-    g_debug("undo: files-dropped signal id %u", id);
+    fm_dnd_log("undo: files-dropped signal id %u", id);
     if (id)
         g_signal_add_emission_hook(id, 0, hook_files_dropped, NULL, NULL);
     id = lookup_signal("prepared", fm_file_ops_job_get_type());
-    g_debug("undo: prepared signal id %u", id);
+    fm_dnd_log("undo: prepared signal id %u", id);
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_prepared, NULL, NULL);
     id = lookup_signal("ask-rename", fm_file_ops_job_get_type());
@@ -757,7 +887,7 @@ static gboolean select_after_last_try(gpointer user_data) /* after the reload */
     SelectAfter* d = user_data;
 
     d->idle = 0;
-    g_debug("undo: after the reload, renamed file %s", select_after_try(d) ? "selected" : "not found, giving up");
+    fm_dnd_log("undo: after the reload, renamed file %s", select_after_try(d) ? "selected" : "not found, giving up");
     select_after_free(d);
     return FALSE;
 }
@@ -790,7 +920,7 @@ static gboolean select_after_first_try(gpointer user_data)
         return FALSE;
     }
     /* the view does not know the file: refresh the folder, once */
-    g_debug("undo: renamed file not in the view yet, reloading the folder");
+    fm_dnd_log("undo: renamed file not in the view yet, reloading the folder");
     d->loaded_handler = g_signal_connect(d->folder, "loaded",
                                          G_CALLBACK(on_select_after_loaded), d);
     d->timeout = g_timeout_add_seconds(SELECT_AFTER_GUARD_S, select_after_guard, d);

@@ -263,13 +263,13 @@ static GtkWidget* view_of_unit(GtkWidget* unit)
 
 /* ---- drag-and-drop debug output ----
  *
- * Printed to stderr, so start pcmanfm from a terminal. It is on while we hunt
- * the stale drag problem; PCMANFM_DND_DEBUG=0 silences it. The time in front
- * of each line is in milliseconds since the last drag-begin. */
+ * Off by default. Start pcmanfm with PCMANFM_DND_DEBUG=1 (from a terminal) to
+ * get the trace on stderr. The time in front of each line is in milliseconds
+ * since the last drag-begin. */
 static gint64 dnd_t0 = 0;
 
-static void dnd_log(const char* fmt, ...) G_GNUC_PRINTF(1, 2);
-static void dnd_log(const char* fmt, ...)
+void fm_dnd_log(const char* fmt, ...) G_GNUC_PRINTF(1, 2);
+void fm_dnd_log(const char* fmt, ...)
 {
     static int enabled = -1;
     va_list ap;
@@ -279,7 +279,7 @@ static void dnd_log(const char* fmt, ...)
     {
         const char* e = g_getenv("PCMANFM_DND_DEBUG");
 
-        enabled = !(e && e[0] == '0');
+        enabled = e && e[0] && e[0] != '0';
     }
     if (!enabled)
         return;
@@ -290,7 +290,7 @@ static void dnd_log(const char* fmt, ...)
                dnd_t0 ? (g_get_monotonic_time() - dnd_t0) / 1000.0 : 0.0, msg);
     g_free(msg);
 }
-#define DND_LOG(...) dnd_log(__VA_ARGS__)
+#define DND_LOG(...) fm_dnd_log(__VA_ARGS__)
 
 /* ---- refresh view after drag-and-drop ----
  *
@@ -428,7 +428,7 @@ static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPa
  */
 #define DND_DROP_TIMEOUT_S   5  /* a performed drop (on us or anyone else) should end the drag by then */
 #define DND_CANCEL_WAIT_MS   1500 /* after gtk_drag_cancel() drag-end should come by then, else we emit it */
-#define DND_PREDROP_MAX_S    60 /* a drag that never dropped is taken as dead after this */
+#define DND_MAX_AGE_S        5  /* a drop later than this after drag-begin is refused (see undo.c) */
 #define DND_RECENT_US        (3 * G_USEC_PER_SEC)
 
 static GdkDragContext* dnd_active = NULL;  /* source context of the open drag */
@@ -437,6 +437,13 @@ static guint dnd_watchdog_id = 0;
 
 static GtkWidget* dnd_src_widget = NULL;  /* the widget the open drag came from (weak) */
 static gint64 dnd_drop_time = 0;          /* when the open drag was dropped, 0 = not yet */
+/* On Wayland the target's "dnd-finished", and so our drag-end, can arrive a few
+ * milliseconds after the drop, BEFORE libfm's drop target has got the data and
+ * emits "files-dropped". That drop is still the drag's own: for a short while
+ * after a drag ended normally after a drop it counts as open (dnd_is_active()). */
+static gint64 dnd_last_end_time = 0;
+static gint64 dnd_last_age = 0;       /* drag-begin to drop of that drag */
+#define DND_END_GRACE_S 5
 
 static void dnd_schedule_check(guint seconds);
 
@@ -565,10 +572,22 @@ static void dnd_src_files_free(void)
 }
 
 /* is one of our own drags open? (used by undo.c to tell stale drops) */
-static gboolean dnd_is_active(void);
+static int dnd_state(void);
+/* 0: no drag of ours, 1: a drag is open (or just ended after a drop) and not too
+ * old, 2: its drop came later than DND_MAX_AGE_S after drag-begin */
+int fm_tab_page_drag_state(void)
+{
+    return dnd_state();
+}
+
+int fm_tab_page_drag_max_age(void)
+{
+    return DND_MAX_AGE_S;
+}
+
 gboolean fm_tab_page_drag_active(void)
 {
-    return dnd_is_active();
+    return dnd_state() == 1;
 }
 
 static void dnd_forget(void)
@@ -880,22 +899,40 @@ static void dnd_verify_sources(GtkWidget* w, GdkDragContext* ctx)
     }
 }
 
-/* A drop that comes later than this after the drag was dropped is taken as
- * stale (see undo.c, "stale drop"). The age counts from the drop, not from
- * drag-begin: a slow but real drag must not look dead. While libfm's "Copy
- * here / Move here" menu is open the user may take as long as they like. */
-#define DND_DROP_MAX_AGE_S 5
-
-static gboolean dnd_is_active(void)
+/* The final safeguard: a drag takes a moment, not seconds. If more than
+ * DND_MAX_AGE_S passed between drag-begin and the drop, the drag is taken as
+ * dead and its drop is stopped (see undo.c, "stale drop"). The age ends at the
+ * drop, so a long "overwrite?" question or "Copy here / Move here" menu
+ * afterwards does not count. */
+static int dnd_state(void)
 {
     gint64 now = g_get_monotonic_time();
+    gint64 age;
 
     if (!dnd_active)
-        return FALSE;
-    if (dnd_drop_time)
-        return now - dnd_drop_time < DND_DROP_MAX_AGE_S * G_USEC_PER_SEC
-               || dnd_popup_menu_visible();
-    return now - dnd_t0 < DND_PREDROP_MAX_S * G_USEC_PER_SEC;
+    {
+        if (!dnd_last_end_time || now - dnd_last_end_time >= DND_END_GRACE_S * G_USEC_PER_SEC)
+            return 0;
+        /* it ended a moment ago after a drop (Wayland: before libfm's drop target
+           has got the data), so this drop is still its own */
+        if (dnd_last_age >= DND_MAX_AGE_S * G_USEC_PER_SEC)
+        {
+            DND_LOG("drop REFUSED: the drag took %.1f s from begin to drop (limit %d s)",
+                    dnd_last_age / 1e6, DND_MAX_AGE_S);
+            return 2;
+        }
+        DND_LOG("drag counts as open: it ended %.0f ms ago after a drop (grace period)",
+                (now - dnd_last_end_time) / 1000.0);
+        return 1;
+    }
+    age = (dnd_drop_time ? dnd_drop_time : now) - dnd_t0;
+    if (age >= DND_MAX_AGE_S * G_USEC_PER_SEC)
+    {
+        DND_LOG("drop REFUSED: the drag took %.1f s from begin to drop (limit %d s)",
+                age / 1e6, DND_MAX_AGE_S);
+        return 2;
+    }
+    return 1;
 }
 
 static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
@@ -913,6 +950,7 @@ static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
         dnd_active = g_object_ref(ctx);
         dnd_t0 = g_get_monotonic_time();
         dnd_drop_time = 0;
+        dnd_last_end_time = 0;
         dnd_src_widget = GTK_IS_WIDGET(w) ? w : NULL;
         if (dnd_src_widget)
             g_object_add_weak_pointer(G_OBJECT(dnd_src_widget), (gpointer*)&dnd_src_widget);
@@ -936,6 +974,11 @@ static gboolean dnd_hook_drag_end(GSignalInvocationHint* ihint, guint n,
     {
         DND_LOG("drag-end: ctx %p ended normally (drop-performed %s)", (void*)ctx,
                 dnd_drop_time ? "was seen" : "was NOT seen");
+        if (dnd_drop_time)
+        {
+            dnd_last_end_time = g_get_monotonic_time();
+            dnd_last_age = dnd_drop_time - dnd_t0;
+        }
         dnd_forget();
     }
     else if (dnd_kill && ctx == dnd_kill->ctx)
