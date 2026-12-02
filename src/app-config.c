@@ -465,6 +465,7 @@ static void fm_app_config_finalize(GObject *object)
 #if FM_CHECK_VERSION(1, 2, 0)
     g_free(cfg->home_path);
 #endif
+    g_free(cfg->view_font);
 
     G_OBJECT_CLASS(fm_app_config_parent_class)->finalize(object);
 }
@@ -712,6 +713,20 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_key_file_get_bool(kf, "ui", "desktop_folder_new_win", &cfg->desktop_folder_new_win);
     fm_key_file_get_bool(kf, "ui", "change_tab_on_drop", &cfg->change_tab_on_drop);
     fm_key_file_get_bool(kf, "ui", "close_on_unmount", &cfg->close_on_unmount);
+    /* font of the file view labels, a Pango font description; none = system default */
+    tmp = g_key_file_get_string(kf, "ui", "view_font", NULL);
+    if (tmp) /* a file without the key must not reset what an earlier file set */
+    {
+        g_free(cfg->view_font);
+        if (tmp[0])
+            cfg->view_font = tmp; /* owned by cfg now */
+        else
+        {
+            cfg->view_font = NULL;
+            g_free(tmp);
+        }
+        tmp = NULL;
+    }
 
 #if FM_CHECK_VERSION(1, 2, 0)
     fm_key_file_get_bool(kf, "ui", "focus_previous", &cfg->focus_previous);
@@ -1181,6 +1196,8 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "desktop_folder_new_win=%d\n", cfg->desktop_folder_new_win);
         g_string_append_printf(buf, "change_tab_on_drop=%d\n", cfg->change_tab_on_drop);
         g_string_append_printf(buf, "close_on_unmount=%d\n", cfg->close_on_unmount);
+        if (cfg->view_font && cfg->view_font[0])
+            g_string_append_printf(buf, "view_font=%s\n", cfg->view_font);
 #if FM_CHECK_VERSION(1, 2, 0)
         g_string_append_printf(buf, "focus_previous=%d\n", cfg->focus_previous);
         g_string_append(buf, "side_pane_mode=");

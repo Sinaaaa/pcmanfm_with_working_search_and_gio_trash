@@ -691,6 +691,92 @@ static void on_whitelist_sel_changed(GtkTreeSelection *selection, GtkWidget *btn
 }
 #endif
 
+#if GTK_CHECK_VERSION(3, 2, 0)
+/* Font of the file view labels (Display tab). The row is built here and put
+ * into the vertical box that holds the other Display options, so pref.ui does
+ * not have to change. GtkFontButton lists the fonts installed on the system. */
+static void on_view_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
+{
+    char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
+
+    g_free(app_config->view_font);
+    app_config->view_font = (font && *font) ? g_strdup(font) : NULL;
+    g_free(font);
+    gtk_widget_set_sensitive(reset_btn, app_config->view_font != NULL);
+    fm_config_emit_changed(fm_config, "view_font");
+}
+
+static void on_view_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
+{
+    char* def = NULL;
+
+    g_free(app_config->view_font);
+    app_config->view_font = NULL;
+    /* show the system font in the button, without triggering "font-set" */
+    g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+    if (def)
+    {
+        g_signal_handlers_block_by_func(btn, on_view_font_set, reset_btn);
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_signal_handlers_unblock_by_func(btn, on_view_font_set, reset_btn);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "view_font");
+}
+
+static void init_view_font_row(GtkBuilder* builder)
+{
+    GObject* anchor = gtk_builder_get_object(builder, "si_unit"); /* a Display tab option */
+    GtkWidget *box = NULL, *w, *row, *label, *btn, *reset;
+    char* def = NULL;
+
+    for (w = anchor ? gtk_widget_get_parent(GTK_WIDGET(anchor)) : NULL; w; w = gtk_widget_get_parent(w))
+        if (GTK_IS_BOX(w) && gtk_orientable_get_orientation(GTK_ORIENTABLE(w)) == GTK_ORIENTATION_VERTICAL)
+        {
+            box = w;
+            break;
+        }
+    if (!box)
+    {
+        g_warning("pref: no place found for the file view font option");
+        return;
+    }
+
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("File view _font:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_font_button_new();
+    gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the file view labels"));
+    gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use the system font"));
+
+    if (app_config->view_font && app_config->view_font[0])
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), app_config->view_font);
+    else
+    {
+        g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+        if (def)
+            gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(reset, app_config->view_font && app_config->view_font[0]);
+    g_signal_connect(btn, "font-set", G_CALLBACK(on_view_font_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_view_font_reset), btn);
+
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
+#else
+static void init_view_font_row(GtkBuilder* builder) { }
+#endif
+
 void fm_edit_preference( GtkWindow* parent, int page )
 {
     if(!pref_dlg)
@@ -791,6 +877,8 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         INIT_BOOL_SHOW(builder, FmConfig, show_full_names, NULL);
         INIT_BOOL_SHOW(builder, FmConfig, shadow_hidden, NULL);
 #endif
+
+        init_view_font_row(builder);
 
         /* 'Layout' tab */
         INIT_BOOL(builder, FmAppConfig, hide_close_btn, NULL);

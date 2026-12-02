@@ -97,6 +97,8 @@ static guint zoom_global_get(FmStandardViewMode mode);
 static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode);
 static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size);
 static void name_trunc_update(FmTabPage* page); /* shortened names at zoom level S */
+static void view_labels_update(FmTabPage* page); /* font + shortened names of the file view labels */
+static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
@@ -912,6 +914,7 @@ void fm_tab_page_destroy(GtkObject *object)
 
     g_debug("fm_tab_page_destroy, folder: %s",
             page->folder ? fm_path_get_basename(fm_folder_get_path(page->folder)) : "(none)");
+    g_signal_handlers_disconnect_by_func(app_config, on_view_font_changed, page);
     free_folder(page);
     if(page->nav_history)
     {
@@ -1115,7 +1118,7 @@ static void  on_folder_view_columns_changed(FmFolderView *fv, FmTabPage *page)
     char **cols;
     guint i;
 
-    name_trunc_update(page); /* the list's columns (and their renderers) may be new */
+    view_labels_update(page); /* the list's columns (and their renderers) may be new */
     if (columns == NULL)
         return;
     i = g_slist_length(columns);
@@ -1250,7 +1253,7 @@ static void on_folder_start_loading(FmFolder* folder, FmTabPage* page)
             fm_folder_model_add_filter(model, fm_tab_page_path_filter, page);
             fm_folder_model_apply_filters(model);
         }
-        name_trunc_update(page);
+        view_labels_update(page);
         fm_folder_view_set_model(fv, model);
         fm_folder_model_set_sort(model, page->sort_by, page->sort_type);
         g_object_unref(model);
@@ -1864,10 +1867,165 @@ static void name_trunc_update(FmTabPage* page)
     else
         gtk_widget_queue_draw(inner);
 }
+
+/* ---- font of the file view labels ----
+ *
+ * app_config->view_font (a Pango font description, NULL = system font) is
+ * applied with one shared CSS provider that is added to the style context of
+ * the inner view widget of each file view only. The side pane, the desktop,
+ * the column headers and the rest of the window keep their fonts. Changing the
+ * option reloads the provider, which restyles every attached view at once; the
+ * item sizes of the icon views are then measured again. */
+#define VIEW_FONT_ATTACHED "fm-view-font"
+static GtkCssProvider* view_font_provider = NULL;
+static char* view_font_loaded = NULL; /* the font the provider was built from */
+
+/* CSS for the font; every part may be left out (NULL or 0) */
+static char* view_font_css(const char* family, double size, gboolean size_px, int weight, const char* style)
+{
+    GString* css = g_string_new("* {");
+    char num[G_ASCII_DTOSTR_BUF_SIZE];
+
+    if (family && *family)
+    {
+        char** names = g_strsplit(family, ",", -1);
+        gboolean first = TRUE;
+        int i;
+
+        for (i = 0; names[i]; i++)
+        {
+            const char* p;
+
+            g_strstrip(names[i]);
+            if (!names[i][0])
+                continue;
+            g_string_append(css, first ? " font-family: \"" : ", \"");
+            first = FALSE;
+            for (p = names[i]; *p; p++)
+            {
+                if (*p == '"' || *p == '\\')
+                    g_string_append_c(css, '\\');
+                g_string_append_c(css, *p);
+            }
+            g_string_append_c(css, '"');
+        }
+        g_strfreev(names);
+        if (!first)
+            g_string_append_c(css, ';');
+    }
+    if (size > 0)
+    {
+        g_ascii_formatd(num, sizeof(num), "%.2f", size); /* always '.', whatever the locale */
+        g_string_append_printf(css, " font-size: %s%s;", num, size_px ? "px" : "pt");
+    }
+    if (weight > 0)
+        g_string_append_printf(css, " font-weight: %d;", weight);
+    if (style)
+        g_string_append_printf(css, " font-style: %s;", style);
+    g_string_append(css, " }");
+    return g_string_free(css, FALSE);
+}
+
+static char* view_font_to_css(const char* font)
+{
+    PangoFontDescription* desc;
+    PangoFontMask set;
+    const char* style = NULL;
+    char* css;
+
+    if (!font || !*font)
+        return g_strdup("");
+    desc = pango_font_description_from_string(font);
+    set = pango_font_description_get_set_fields(desc);
+    if (set & PANGO_FONT_MASK_STYLE)
+    {
+        switch (pango_font_description_get_style(desc))
+        {
+        case PANGO_STYLE_ITALIC: style = "italic"; break;
+        case PANGO_STYLE_OBLIQUE: style = "oblique"; break;
+        default: style = "normal"; break;
+        }
+    }
+    css = view_font_css((set & PANGO_FONT_MASK_FAMILY) ? pango_font_description_get_family(desc) : NULL,
+                        (set & PANGO_FONT_MASK_SIZE) ? pango_font_description_get_size(desc) / (double)PANGO_SCALE : 0,
+                        pango_font_description_get_size_is_absolute(desc),
+                        (set & PANGO_FONT_MASK_WEIGHT) ? (int)pango_font_description_get_weight(desc) : 0,
+                        style);
+    pango_font_description_free(desc);
+    return css;
+}
+
+static void view_font_reload(void)
+{
+    const char* font = (app_config->view_font && app_config->view_font[0]) ? app_config->view_font : NULL;
+    char* css;
+
+    if (view_font_provider && g_strcmp0(view_font_loaded, font) == 0)
+        return;
+    if (!view_font_provider)
+        view_font_provider = gtk_css_provider_new();
+    css = view_font_to_css(font);
+    gtk_css_provider_load_from_data(view_font_provider, css, -1, NULL);
+    g_free(css);
+    g_free(view_font_loaded);
+    view_font_loaded = g_strdup(font);
+}
+
+static GtkWidget* view_inner_widget(FmTabPage* page)
+{
+    GtkWidget* inner;
+
+    if (!page->folder_view || !GTK_IS_BIN(page->folder_view))
+        return NULL;
+    inner = gtk_bin_get_child(GTK_BIN(page->folder_view));
+    if (inner && GTK_IS_VIEWPORT(inner))
+        inner = gtk_bin_get_child(GTK_BIN(inner));
+    return inner;
+}
+
+/* attach the provider to the current inner view (it is re-created by libfm
+ * on zoom, view mode and drop rebuilds, see name_trunc_update()) */
+static void view_font_apply(FmTabPage* page)
+{
+    GtkWidget* inner = view_inner_widget(page);
+
+    if (!inner)
+        return;
+    view_font_reload();
+    if (g_object_get_data(G_OBJECT(inner), VIEW_FONT_ATTACHED))
+        return;
+    g_object_set_data(G_OBJECT(inner), VIEW_FONT_ATTACHED, GINT_TO_POINTER(1));
+    gtk_style_context_add_provider(gtk_widget_get_style_context(inner),
+                                   GTK_STYLE_PROVIDER(view_font_provider),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    if (view_font_loaded) /* a custom font: the rows were measured with the old one */
+        name_trunc_refresh_rows(inner);
+}
+
+/* "changed::view_font" of app_config, connected per page */
+static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page)
+{
+    GtkWidget* inner = view_inner_widget(page);
+    gboolean attached = inner && g_object_get_data(G_OBJECT(inner), VIEW_FONT_ATTACHED);
+
+    view_font_apply(page); /* reloads the provider, which restyles the attached views */
+    if (attached)
+        name_trunc_refresh_rows(inner);
+}
 #else /* GTK 2: not supported */
 static void name_trunc_update(FmTabPage* page) { }
 static void name_trunc_install_hooks(void) { }
+static void view_font_apply(FmTabPage* page) { }
+static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page) { }
 #endif
+
+/* everything that is set on the label renderers of the file view; called after each
+ * change of the view, its model, its zoom or its columns */
+static void view_labels_update(FmTabPage* page)
+{
+    view_font_apply(page);
+    name_trunc_update(page);
+}
 
 /* Rebuild the view: switch to another mode and back, so that the view (with
  * its icon renderer) is created anew with the wanted size. */
@@ -1916,7 +2074,7 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
         fm_folder_model_set_icon_size(model, size);
     g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(size));
     g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)mode + 1));
-    name_trunc_update(page); /* before thumb_batch_start(): the row updates must reach the view */
+    view_labels_update(page); /* before thumb_batch_start(): the row updates must reach the view */
     thumb_batch_start(page);
 }
 
@@ -1934,7 +2092,7 @@ void fm_tab_page_zoom_refresh(FmTabPage* page)
     mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
     if (zoom_global_get(mode) == 0)
     {
-        name_trunc_update(page);
+        view_labels_update(page);
         return;
     }
     stored_mode = g_object_get_data(G_OBJECT(page), ZOOM_MODE_KEY);
@@ -1949,7 +2107,7 @@ void fm_tab_page_zoom_refresh(FmTabPage* page)
     g_debug("zoom: view built with %u, wanted %u", applied, desired);
     if (desired != 0 && desired != applied)
         zoom_regenerate(page, mode, desired);
-    name_trunc_update(page);
+    view_labels_update(page);
 }
 
 /* the size the page shows (or is about to show) its folder with */
@@ -1997,7 +2155,7 @@ static void zoom_set_model(FmTabPage* page, FmFolderView* fv, FmFolderModel* mod
 
     if (changed)
         zoom_global_set(mode, desired);
-    name_trunc_update(page); /* decided before the rows arrive: no relayout needed */
+    view_labels_update(page); /* decided before the rows arrive: no relayout needed */
     fm_folder_view_set_model(fv, model);
     if (changed)
         zoom_global_set(mode, saved);
@@ -2448,6 +2606,7 @@ static void fm_tab_page_init(FmTabPage *page)
     FmSidePaneMode mode = app_config->side_pane_mode;
 
     name_trunc_install_hooks(); /* once; must run before the first folder view is created */
+    g_signal_connect(app_config, "changed::view_font", G_CALLBACK(on_view_font_changed), page);
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
 #if FM_CHECK_VERSION(1, 2, 0)
