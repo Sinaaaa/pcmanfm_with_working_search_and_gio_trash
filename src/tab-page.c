@@ -34,6 +34,7 @@
 #include "gseal-gtk-compat.h"
 
 #include <stdlib.h>
+#include <string.h>
 #include <fnmatch.h>
 
 /* Additional entries for FmFileMenu popup */
@@ -95,6 +96,7 @@ static char* format_status_text(FmTabPage* page);
 static guint zoom_global_get(FmStandardViewMode mode);
 static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode);
 static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size);
+static void name_trunc_update(FmTabPage* page); /* shortened names at zoom level S */
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
@@ -1113,6 +1115,7 @@ static void  on_folder_view_columns_changed(FmFolderView *fv, FmTabPage *page)
     char **cols;
     guint i;
 
+    name_trunc_update(page); /* the list's columns (and their renderers) may be new */
     if (columns == NULL)
         return;
     i = g_slist_length(columns);
@@ -1247,6 +1250,7 @@ static void on_folder_start_loading(FmFolder* folder, FmTabPage* page)
             fm_folder_model_add_filter(model, fm_tab_page_path_filter, page);
             fm_folder_model_apply_filters(model);
         }
+        name_trunc_update(page);
         fm_folder_view_set_model(fv, model);
         fm_folder_model_set_sort(model, page->sort_by, page->sort_type);
         g_object_unref(model);
@@ -1557,6 +1561,314 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
     return zoom_window_get(page, mode);
 }
 
+/* ---- shortened file names at zoom level S ----
+ *
+ * In the smallest zoom level (icon size below 44, level S of main-win.c) the
+ * name of a file is shown as its first NAME_TRUNC_KEEP characters, an ellipsis
+ * and the extension. Only the displayed text changes: the model, sorting,
+ * the status bar and the real names are untouched. Search tabs (search://) and
+ * the side pane are left alone; only the name column / name renderer of the
+ * folder view is touched.
+ *
+ * The text is replaced with a cell data function on the name renderer, which
+ * runs after the view's own "text" attribute mapping. libfm re-creates the
+ * inner view (and so the renderers) on every zoom, view mode or drop rebuild,
+ * therefore name_trunc_update() is called after each of those. The state that
+ * was applied is remembered on the inner view widget.
+ */
+#if GTK_CHECK_VERSION(3, 0, 0)
+#define NAME_TRUNC_KEEP     15
+#define NAME_TRUNC_MAX_SIZE 44 /* icon sizes below it are level S, see zoom_level_for_size() */
+#define NAME_TRUNC_STATE    "fm-name-trunc"
+#define NAME_TRUNC_HOOKED   "fm-name-trunc-hooked"
+
+/* the extension starts at the last '.'; folders and ".dotfiles" have none */
+static const char* name_ext_start(const char* name, gboolean is_dir)
+{
+    const char* dot = is_dir ? NULL : strrchr(name, '.');
+
+    return (dot && dot != name) ? dot : NULL;
+}
+
+/* "A-very-long-file-name.txt" -> "A-very-long-fil" "\u2026" ".txt"; NULL if the name is short enough */
+static char* shorten_name(const char* name, gboolean is_dir)
+{
+    const char* dot = name_ext_start(name, is_dir);
+    const char* cut;
+    glong stem_len = dot ? g_utf8_pointer_to_offset(name, dot) : g_utf8_strlen(name, -1);
+
+    if (stem_len <= NAME_TRUNC_KEEP)
+        return NULL;
+    cut = g_utf8_offset_to_pointer(name, NAME_TRUNC_KEEP);
+    return g_strdup_printf("%.*s\xe2\x80\xa6%s", (int)(cut - name), name, dot ? dot : "");
+}
+
+/* ExoIconView (libfm's bundled icon view) does not implement
+ * gtk_cell_layout_get_cells(), and FmStandardView keeps its renderers private.
+ * So the cell layout interface of ExoIconView is patched once, before the
+ * first view is made: pack_start/pack_end/clear are wrapped (a slot exo leaves
+ * empty is just skipped) to keep a list of the packed renderers on the view,
+ * and get_cells returns that list. */
+#define EXO_CELLS_KEY "fm-exo-cells"
+static void (*exo_pack_start_orig)(GtkCellLayout*, GtkCellRenderer*, gboolean);
+static void (*exo_pack_end_orig)(GtkCellLayout*, GtkCellRenderer*, gboolean);
+static void (*exo_clear_orig)(GtkCellLayout*);
+static GList* (*exo_get_cells_orig)(GtkCellLayout*);
+
+static void exo_cells_remember(GtkCellLayout* layout, GtkCellRenderer* cell)
+{
+    GList* cells = g_object_steal_data(G_OBJECT(layout), EXO_CELLS_KEY);
+
+    g_object_set_data_full(G_OBJECT(layout), EXO_CELLS_KEY, g_list_append(cells, cell),
+                           (GDestroyNotify)g_list_free);
+}
+
+static void exo_pack_start(GtkCellLayout* layout, GtkCellRenderer* cell, gboolean expand)
+{
+    if (exo_pack_start_orig)
+        exo_pack_start_orig(layout, cell, expand);
+    exo_cells_remember(layout, cell);
+}
+
+static void exo_pack_end(GtkCellLayout* layout, GtkCellRenderer* cell, gboolean expand)
+{
+    if (exo_pack_end_orig)
+        exo_pack_end_orig(layout, cell, expand);
+    exo_cells_remember(layout, cell);
+}
+
+static void exo_clear(GtkCellLayout* layout)
+{
+    if (exo_clear_orig)
+        exo_clear_orig(layout);
+    g_object_set_data(G_OBJECT(layout), EXO_CELLS_KEY, NULL); /* frees the list */
+}
+
+static GList* exo_get_cells(GtkCellLayout* layout)
+{
+    GList* mine = g_object_get_data(G_OBJECT(layout), EXO_CELLS_KEY);
+
+    if (!mine && exo_get_cells_orig)
+        return exo_get_cells_orig(layout);
+    return g_list_copy(mine);
+}
+
+/* Called once from fm_tab_page_init(), before the first folder view exists:
+ * a throw-away icon view makes ExoIconView's type exist so it can be patched. */
+static void name_trunc_install_hooks(void)
+{
+    static gboolean tried = FALSE;
+    GtkWidget *dummy, *inner;
+    GtkCellLayoutIface* iface;
+
+    if (tried)
+        return;
+    tried = TRUE;
+    dummy = GTK_WIDGET(fm_standard_view_new(FM_FV_ICON_VIEW, NULL, NULL));
+    g_object_ref_sink(dummy);
+    inner = GTK_IS_BIN(dummy) ? gtk_bin_get_child(GTK_BIN(dummy)) : NULL;
+    if (inner && GTK_IS_VIEWPORT(inner))
+        inner = gtk_bin_get_child(GTK_BIN(inner));
+    if (inner && GTK_IS_CELL_LAYOUT(inner) && !GTK_IS_TREE_VIEW(inner))
+    {
+        iface = g_type_interface_peek(G_OBJECT_GET_CLASS(inner), GTK_TYPE_CELL_LAYOUT);
+        if (iface)
+        {
+            exo_pack_start_orig = iface->pack_start;
+            exo_pack_end_orig = iface->pack_end;
+            exo_clear_orig = iface->clear;
+            exo_get_cells_orig = iface->get_cells;
+            iface->pack_start = exo_pack_start;
+            iface->pack_end = exo_pack_end;
+            iface->clear = exo_clear;
+            iface->get_cells = exo_get_cells;
+        }
+    }
+    gtk_widget_destroy(dummy);
+    g_object_unref(dummy);
+}
+
+static void name_trunc_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
+                                 GtkTreeModel* model, GtkTreeIter* it, gpointer data)
+{
+    FmFileInfo* fi = NULL;
+    char* shortened;
+
+    /* COL_INFO is a plain pointer (not referenced) */
+    gtk_tree_model_get(model, it, FM_FOLDER_MODEL_COL_INFO, &fi, -1);
+    if (!fi)
+        return;
+    shortened = shorten_name(fm_file_info_get_disp_name(fi), fm_file_info_is_dir(fi));
+    if (shortened)
+    {
+        g_object_set(cell, "text", shortened, NULL);
+        g_free(shortened);
+    }
+    /* else: keep the text the view's attribute mapping has just set */
+}
+
+/* The edit entry of a renderer is filled from its "text", i.e. with the
+ * shortened name, and confirming it would rename the file to that. Put the
+ * real name back (and select the part before the extension, as usual). */
+static void on_name_editing_started(GtkCellRenderer* cell, GtkCellEditable* editable,
+                                    const char* path_str, gpointer user_data)
+{
+    GtkWidget* view = GTK_WIDGET(user_data);
+    GtkTreeModel* model = NULL;
+    GtkTreeIter it;
+    FmFileInfo* fi = NULL;
+
+    g_object_get(view, "model", &model, NULL);
+    if (model && GTK_IS_ENTRY(editable)
+        && gtk_tree_model_get_iter_from_string(model, &it, path_str))
+    {
+        gtk_tree_model_get(model, &it, FM_FOLDER_MODEL_COL_INFO, &fi, -1);
+        if (fi)
+        {
+            const char* name = fm_file_info_get_disp_name(fi);
+
+            if (g_strcmp0(gtk_entry_get_text(GTK_ENTRY(editable)), name) != 0)
+            {
+                const char* dot = name_ext_start(name, fm_file_info_is_dir(fi));
+
+                gtk_entry_set_text(GTK_ENTRY(editable), name);
+                gtk_editable_select_region(GTK_EDITABLE(editable), 0,
+                                           dot ? (gint)g_utf8_pointer_to_offset(name, dot) : -1);
+            }
+        }
+    }
+    if (model)
+        g_object_unref(model);
+}
+
+/* Set (or remove) the data function on one text renderer and hook its rename entry. */
+static void name_trunc_set_cell(GtkCellLayout* layout, GtkCellRenderer* r, GtkWidget* view, gboolean want)
+{
+    gtk_cell_layout_set_cell_data_func(layout, r, want ? name_trunc_data_func : NULL, NULL, NULL);
+    if (!g_object_get_data(G_OBJECT(r), NAME_TRUNC_HOOKED))
+    {
+        g_object_set_data(G_OBJECT(r), NAME_TRUNC_HOOKED, GINT_TO_POINTER(1));
+        g_signal_connect(r, "editing-started", G_CALLBACK(on_name_editing_started), view);
+    }
+}
+
+/* Set (or remove) the data function on the text renderers of @layout.
+ * @area: the layout's cell area when it has several text renderers (a list
+ * column); only the renderer showing the name is used then. Returns whether
+ * a renderer was handled. */
+static gboolean name_trunc_apply(GtkCellLayout* layout, GtkWidget* view, gboolean want,
+                                 gboolean only_name)
+{
+    GList* cells = gtk_cell_layout_get_cells(layout), *l;
+    GtkCellArea* area = only_name ? gtk_cell_layout_get_area(layout) : NULL;
+    gboolean done = FALSE;
+
+    for (l = cells; l; l = l->next)
+    {
+        GtkCellRenderer* r = l->data;
+
+        if (!GTK_IS_CELL_RENDERER_TEXT(r))
+            continue;
+        if (area && gtk_cell_area_attribute_get_column(area, r, "text") != (gint)FM_FOLDER_MODEL_COL_NAME)
+            continue;
+        name_trunc_set_cell(layout, r, view, want);
+        done = TRUE;
+    }
+    g_list_free(cells);
+    return done;
+}
+
+/* Only normal folders at level S; not search tabs (same "search:" test as
+ * on_search_page_loaded() in main-win.c) and not views without a zoom. */
+static gboolean name_trunc_wanted(FmTabPage* page)
+{
+    FmPath* cwd;
+    char* disp;
+    guint size;
+    gboolean search;
+
+    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
+        return FALSE;
+    size = zoom_desired(page, fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view)));
+    if (size == 0 || size >= NAME_TRUNC_MAX_SIZE)
+        return FALSE;
+    cwd = fm_tab_page_get_cwd(page);
+    if (!cwd)
+        return FALSE;
+    disp = fm_path_display_name(cwd, TRUE);
+    search = g_str_has_prefix(disp, "search:");
+    g_free(disp);
+    return !search;
+}
+
+/* The items of an icon view keep the sizes measured with the old text, so tell
+ * the view that all rows changed once. */
+static void name_trunc_refresh_rows(GtkWidget* inner)
+{
+    GtkTreeModel* model = NULL;
+    GtkTreeIter it;
+
+    g_object_get(inner, "model", &model, NULL);
+    if (model && gtk_tree_model_get_iter_first(model, &it))
+    {
+        do
+        {
+            GtkTreePath* tp = gtk_tree_model_get_path(model, &it);
+
+            gtk_tree_model_row_changed(model, tp, &it);
+            gtk_tree_path_free(tp);
+        }
+        while (gtk_tree_model_iter_next(model, &it));
+    }
+    if (model)
+        g_object_unref(model);
+    gtk_widget_queue_resize(inner);
+}
+
+static void name_trunc_update(FmTabPage* page)
+{
+    GtkWidget* inner;
+    gboolean want, was, done = FALSE;
+
+    if (!page->folder_view || !GTK_IS_BIN(page->folder_view))
+        return;
+    inner = gtk_bin_get_child(GTK_BIN(page->folder_view));
+    if (inner && GTK_IS_VIEWPORT(inner))
+        inner = gtk_bin_get_child(GTK_BIN(inner));
+    if (!inner)
+        return;
+    want = name_trunc_wanted(page);
+    was = g_object_get_data(G_OBJECT(inner), NAME_TRUNC_STATE) != NULL;
+    if (!want && !was)
+        return; /* nothing was ever set on this view */
+
+    if (GTK_IS_TREE_VIEW(inner))
+    {
+        GList* cols = gtk_tree_view_get_columns(GTK_TREE_VIEW(inner)), *l;
+
+        for (l = cols; l; l = l->next)
+            if (name_trunc_apply(GTK_CELL_LAYOUT(l->data), inner, want, TRUE))
+                done = TRUE;
+        /* could not find the name column by its attribute: use the first column */
+        if (!done && cols)
+            name_trunc_apply(GTK_CELL_LAYOUT(cols->data), inner, want, FALSE);
+        g_list_free(cols);
+    }
+    else if (GTK_IS_CELL_LAYOUT(inner)) /* icon, compact and thumbnail views: one text renderer */
+        done = name_trunc_apply(GTK_CELL_LAYOUT(inner), inner, want, FALSE); /* see name_trunc_install_hooks() */
+    if (!done)
+        return; /* nothing found: do not remember a state, try again next time */
+    g_object_set_data(G_OBJECT(inner), NAME_TRUNC_STATE, want ? GINT_TO_POINTER(1) : NULL);
+    if (want != was)
+        name_trunc_refresh_rows(inner);
+    else
+        gtk_widget_queue_draw(inner);
+}
+#else /* GTK 2: not supported */
+static void name_trunc_update(FmTabPage* page) { }
+static void name_trunc_install_hooks(void) { }
+#endif
+
 /* Rebuild the view: switch to another mode and back, so that the view (with
  * its icon renderer) is created anew with the wanted size. */
 static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size)
@@ -1604,6 +1916,7 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
         fm_folder_model_set_icon_size(model, size);
     g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(size));
     g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)mode + 1));
+    name_trunc_update(page); /* before thumb_batch_start(): the row updates must reach the view */
     thumb_batch_start(page);
 }
 
@@ -1620,7 +1933,10 @@ void fm_tab_page_zoom_refresh(FmTabPage* page)
         return;
     mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
     if (zoom_global_get(mode) == 0)
+    {
+        name_trunc_update(page);
         return;
+    }
     stored_mode = g_object_get_data(G_OBJECT(page), ZOOM_MODE_KEY);
     if (!stored_mode || GPOINTER_TO_INT(stored_mode) - 1 != (gint)mode)
         applied = zoom_global_get(mode); /* first time, or the mode was changed: built with the global size */
@@ -1633,6 +1949,7 @@ void fm_tab_page_zoom_refresh(FmTabPage* page)
     g_debug("zoom: view built with %u, wanted %u", applied, desired);
     if (desired != 0 && desired != applied)
         zoom_regenerate(page, mode, desired);
+    name_trunc_update(page);
 }
 
 /* the size the page shows (or is about to show) its folder with */
@@ -1680,6 +1997,7 @@ static void zoom_set_model(FmTabPage* page, FmFolderView* fv, FmFolderModel* mod
 
     if (changed)
         zoom_global_set(mode, desired);
+    name_trunc_update(page); /* decided before the rows arrive: no relayout needed */
     fm_folder_view_set_model(fv, model);
     if (changed)
         zoom_global_set(mode, saved);
@@ -2129,6 +2447,7 @@ static void fm_tab_page_init(FmTabPage *page)
     AtkRelation *relation;
     FmSidePaneMode mode = app_config->side_pane_mode;
 
+    name_trunc_install_hooks(); /* once; must run before the first folder view is created */
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
 #if FM_CHECK_VERSION(1, 2, 0)
