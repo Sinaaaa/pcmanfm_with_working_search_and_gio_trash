@@ -1960,8 +1960,6 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
 #define NAME_TRUNC_MAX_SIZE 44 /* icon sizes below it are level S, see zoom_level_for_size() */
 #define NAME_TRUNC_STATE    "fm-name-trunc"
 #define NAME_TRUNC_HOOKED   "fm-name-trunc-hooked"
-#define LABEL_DARK_BG       "fm-label-dark-bg"      /* on the inner view: its background is dark */
-#define LABEL_THEME_HOOKED  "fm-label-theme-hooked" /* on the inner view: "style-updated" is connected */
 #define LABEL_MARK_RGB      "fm-label-mark-rgb"     /* on a renderer: 0x01RRGGBB while the row being drawn is marked */
 
 /* the extension starts at the last '.'; folders and ".dotfiles" have none */
@@ -2130,8 +2128,7 @@ static void name_trunc_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
 {
     GtkWidget* view = GTK_WIDGET(data);
     FmFileInfo* fi = NULL;
-    GdkRGBA rgba;
-    int mark = -1;
+    guint rgb = 0;
 
     /* COL_INFO is a plain pointer (not referenced) */
     gtk_tree_model_get(model, it, FM_FOLDER_MODEL_COL_INFO, &fi, -1);
@@ -2152,13 +2149,9 @@ static void name_trunc_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
        label_cell_render() below. The data function runs right before each row
        is drawn, so the value always belongs to the row about to be rendered. */
     if (fm_file_info_is_dir(fi) && !fm_folder_marks_is_empty())
-        mark = fm_folder_marks_get(fm_file_info_get_path(fi));
-    if (mark >= 0 && fm_folder_mark_get_rgba(mark, g_object_get_data(G_OBJECT(view), LABEL_DARK_BG) != NULL, &rgba))
-        g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB,
-                          GUINT_TO_POINTER(0x01000000u
-                                           | ((guint)(rgba.red * 255 + 0.5) << 16)
-                                           | ((guint)(rgba.green * 255 + 0.5) << 8)
-                                           | (guint)(rgba.blue * 255 + 0.5)));
+        rgb = fm_folder_marks_get(fm_file_info_get_path(fi));
+    if (rgb)
+        g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, GUINT_TO_POINTER(rgb));
     else if (g_object_get_data(G_OBJECT(cell), LABEL_MARK_RGB))
         g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, NULL);
 }
@@ -2286,37 +2279,6 @@ static void name_trunc_refresh_rows(GtkWidget* inner)
     gtk_widget_queue_resize(inner);
 }
 
-/* Is the view drawn on a dark background? Light label text means it is. The
- * palette of the folder marks is pastel, which is fine on dark but too pale on
- * light backgrounds, where a deeper tone of the same hue is used instead. */
-static gboolean label_theme_is_dark(GtkWidget* inner)
-{
-    GdkRGBA fg;
-
-    gtk_style_context_get_color(gtk_widget_get_style_context(inner), GTK_STATE_FLAG_NORMAL, &fg);
-    return (0.2126 * fg.red + 0.7152 * fg.green + 0.0722 * fg.blue) > 0.5;
-}
-
-static void on_label_style_updated(GtkWidget* inner, gpointer user_data)
-{
-    gboolean dark = label_theme_is_dark(inner);
-
-    if (dark != (g_object_get_data(G_OBJECT(inner), LABEL_DARK_BG) != NULL))
-    {
-        g_object_set_data(G_OBJECT(inner), LABEL_DARK_BG, dark ? GINT_TO_POINTER(1) : NULL);
-        gtk_widget_queue_draw(inner);
-    }
-}
-
-static void label_theme_hook(GtkWidget* inner)
-{
-    if (g_object_get_data(G_OBJECT(inner), LABEL_THEME_HOOKED))
-        return;
-    g_object_set_data(G_OBJECT(inner), LABEL_THEME_HOOKED, GINT_TO_POINTER(1));
-    g_object_set_data(G_OBJECT(inner), LABEL_DARK_BG, label_theme_is_dark(inner) ? GINT_TO_POINTER(1) : NULL);
-    g_signal_connect(inner, "style-updated", G_CALLBACK(on_label_style_updated), NULL);
-}
-
 static void name_trunc_update(FmTabPage* page)
 {
     GtkWidget* inner;
@@ -2332,7 +2294,6 @@ static void name_trunc_update(FmTabPage* page)
     want = name_trunc_wanted(page);
     was = g_object_get_data(G_OBJECT(inner), NAME_TRUNC_STATE) != NULL;
     label_hook_installed = FALSE;
-    label_theme_hook(inner);
     /* the data function is needed in any case (folder marks), the shortening
        is switched by NAME_TRUNC_STATE below */
 

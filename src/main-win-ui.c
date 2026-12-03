@@ -102,14 +102,7 @@ static const char main_menu_xml[] =
     "<menu action='FolderMarks'>"
       "<menuitem action='MarkClear'/>"
       "<separator/>"
-      "<menuitem action='Mark0'/>"
-      "<menuitem action='Mark1'/>"
-      "<menuitem action='Mark2'/>"
-      "<menuitem action='Mark3'/>"
-      "<menuitem action='Mark4'/>"
-      "<menuitem action='Mark5'/>"
-      "<menuitem action='Mark6'/>"
-      "<menuitem action='Mark7'/>"
+      /* the color strips are appended to this menu in fm_main_win_init() */
     "</menu>"
     "<separator/>"
     "<menu action='Toolbar'>"
@@ -239,7 +232,6 @@ static GtkActionEntry main_win_actions[]=
         /* other see below: 'ShowHidden' 'ShowStatus' 'Fullscreen' 'IconView'... */
         {"FolderView", "view-choose", N_("Fo_lder View Mode"), NULL, NULL, NULL},
         {"Sort", NULL, N_("S_ort Files"), NULL, NULL, NULL},
-        /* the color actions Mark0..Mark7 are made in fm_main_win_init(), one per palette color */
         {"FolderMarks", NULL, N_("Folder Mar_k of Current Folder"), NULL, NULL, NULL},
         {"MarkClear", NULL, N_("_Clear Current Folder Mark"), NULL, N_("Remove the color mark of the folder you are in"), G_CALLBACK(on_folder_mark_clear)},
         {"SizeBigger", GTK_STOCK_ZOOM_IN, N_("Zoom _In"), "<Ctrl>KP_Add", NULL, G_CALLBACK(on_size_increment)},

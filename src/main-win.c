@@ -106,7 +106,7 @@ static void on_mingle_dirs(GtkToggleAction* act, FmMainWin* win);
 static void on_sort_ignore_case(GtkToggleAction* act, FmMainWin* win);
 #endif
 static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win);
-static void on_folder_mark_set(GtkAction* act, FmMainWin* win);
+static void on_folder_mark_set(GtkMenuItem* item, FmMainWin* win);
 static void on_folder_mark_clear(GtkAction* act, FmMainWin* win);
 static void on_show_side_pane(GtkToggleAction* act, FmMainWin* win);
 static void on_dual_pane(GtkToggleAction* act, FmMainWin* win);
@@ -327,36 +327,76 @@ static void update_view_menu(FmMainWin* win)
     win->in_update = FALSE;
 }
 
-/* View > Folder Marks: the mark of the current folder is shown with a check
- * mark behind its color, "Clear" is only usable if the folder is marked. The
- * state is read each time the View menu is opened, so it is right for every
- * window and tab without any bookkeeping. */
+/* View > Folder Mark of Current Folder: each color is a wide strip. The strip
+ * of the color the current folder has now shows a check mark, "Clear" is only
+ * usable if the folder is marked. The state is read each time the View menu is
+ * opened, so it is right for every window and tab without any bookkeeping. */
+#if GTK_CHECK_VERSION(3, 0, 0)
+static gboolean on_mark_strip_draw(GtkWidget* strip, cairo_t* cr, gpointer user_data)
+{
+    guint rgb = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(strip), "fm-mark-color"));
+    double w = gtk_widget_get_allocated_width(strip), h = gtk_widget_get_allocated_height(strip);
+    double r = ((rgb >> 16) & 0xff) / 255.0, g = ((rgb >> 8) & 0xff) / 255.0, b = (rgb & 0xff) / 255.0;
+    double rad = 3.0;
+
+    /* rounded rectangle */
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, w - 0.5 - rad, 0.5 + rad,     rad, -G_PI / 2, 0);
+    cairo_arc(cr, w - 0.5 - rad, h - 0.5 - rad, rad, 0,          G_PI / 2);
+    cairo_arc(cr, 0.5 + rad,     h - 0.5 - rad, rad, G_PI / 2,   G_PI);
+    cairo_arc(cr, 0.5 + rad,     0.5 + rad,     rad, G_PI,       3 * G_PI / 2);
+    cairo_close_path(cr);
+    cairo_set_source_rgb(cr, r, g, b);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.3); /* thin outline: light colors stay visible on a light menu */
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    if (g_object_get_data(G_OBJECT(strip), "fm-mark-checked"))
+    {
+        double c = (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.55 ? 0.0 : 1.0; /* black or white tick */
+        double cx = w / 2, cy = h / 2;
+
+        cairo_set_source_rgb(cr, c, c, c);
+        cairo_set_line_width(cr, 2.0);
+        cairo_move_to(cr, cx - 5, cy);
+        cairo_line_to(cr, cx - 2, cy + 3);
+        cairo_line_to(cr, cx + 4, cy - 3);
+        cairo_stroke(cr);
+    }
+    return TRUE;
+}
+#endif
+
 static void update_folder_marks_menu(FmMainWin* win)
 {
     FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
-    int cur = cwd ? fm_folder_marks_get(cwd) : -1;
+    guint cur = cwd ? fm_folder_marks_get(cwd) : 0;
     GtkAction* act;
-    int i;
+    GtkWidget* item;
 
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/FolderMarks/MarkClear");
     if (act)
-        gtk_action_set_sensitive(act, cur >= 0);
-    for (i = 0; i < FM_FOLDER_MARK_COUNT; i++)
+        gtk_action_set_sensitive(act, cur != 0);
+    item = gtk_ui_manager_get_widget(win->ui, "/menubar/ViewMenu/FolderMarks");
+    item = item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(item)) : NULL;
+    if (item)
     {
-        char* path = g_strdup_printf("/menubar/ViewMenu/FolderMarks/Mark%d", i);
-        char* label;
+        GList* kids = gtk_container_get_children(GTK_CONTAINER(item)), *l;
 
-        act = gtk_ui_manager_get_action(win->ui, path);
-        g_free(path);
-        if (!act)
-            continue;
-        if (i == cur)
-            label = g_strdup_printf("%s  \xE2\x9C\x93", fm_folder_mark_label(i)); /* U+2713 */
-        else
-            label = g_strdup(fm_folder_mark_label(i));
-        gtk_action_set_label(act, label);
-        g_free(label);
-        gtk_action_set_sensitive(act, cwd != NULL);
+        for (l = kids; l; l = l->next)
+        {
+            GtkWidget* kid = l->data;
+            guint color = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(kid), "fm-mark-color"));
+            GtkWidget* strip;
+
+            if (!color) /* "Clear" and the separator */
+                continue;
+            gtk_widget_set_sensitive(kid, cwd != NULL);
+            strip = gtk_bin_get_child(GTK_BIN(kid));
+            g_object_set_data(G_OBJECT(strip), "fm-mark-checked", (color == cur) ? GINT_TO_POINTER(1) : NULL);
+            gtk_widget_queue_draw(strip);
+        }
+        g_list_free(kids);
     }
 }
 
@@ -1016,36 +1056,6 @@ static void fm_main_win_init(FmMainWin *win)
                                        G_N_ELEMENTS(main_win_path_bar_mode_actions),
                                        0, G_CALLBACK(on_path_bar_mode), win);
 
-    /* View > Folder Marks: one action per palette color, its swatch is the menu icon */
-    {
-        int mi;
-
-        for (mi = 0; mi < FM_FOLDER_MARK_COUNT; mi++)
-        {
-            char mname[16];
-            GtkAction* mact;
-#if GTK_CHECK_VERSION(3, 0, 0)
-            GdkPixbuf* swatch;
-#endif
-
-            g_snprintf(mname, sizeof(mname), "Mark%d", mi);
-            mact = gtk_action_new(mname, fm_folder_mark_label(mi), NULL, NULL);
-#if GTK_CHECK_VERSION(3, 0, 0)
-            swatch = fm_folder_mark_swatch(mi, 16);
-            if (swatch)
-            {
-                gtk_action_set_gicon(mact, G_ICON(swatch));
-                g_object_unref(swatch);
-            }
-#endif
-            gtk_action_set_always_show_image(mact, TRUE); /* even if the theme hides menu icons */
-            g_object_set_data(G_OBJECT(mact), "fm-mark-idx", GINT_TO_POINTER(mi));
-            g_signal_connect(mact, "activate", G_CALLBACK(on_folder_mark_set), win);
-            gtk_action_group_add_action(act_grp, mact);
-            g_object_unref(mact);
-        }
-    }
-
     accel_grp = gtk_ui_manager_get_accel_group(ui);
     gtk_window_add_accel_group(GTK_WINDOW(win), accel_grp);
 
@@ -1074,6 +1084,34 @@ static void fm_main_win_init(FmMainWin *win)
         if (view_menu)
             g_signal_connect(view_menu, "show", G_CALLBACK(on_view_menu_show), win);
     }
+#if GTK_CHECK_VERSION(3, 0, 0)
+    /* the color strips, one per palette entry, below "Clear" and the separator */
+    {
+        GtkWidget* marks_item = gtk_ui_manager_get_widget(ui, "/menubar/ViewMenu/FolderMarks");
+        GtkWidget* marks_menu = marks_item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(marks_item)) : NULL;
+        int mi;
+
+        for (mi = 0; marks_menu && mi < fm_folder_marks_n_colors(); mi++)
+        {
+            GtkWidget* item = gtk_menu_item_new();
+            GtkWidget* strip = gtk_drawing_area_new();
+            gpointer color = GUINT_TO_POINTER(fm_folder_marks_color(mi));
+
+            gtk_widget_set_size_request(strip, 160, 14); /* about 20 characters wide; it grows with the menu */
+            gtk_widget_set_margin_top(strip, 2);
+            gtk_widget_set_margin_bottom(strip, 2);
+            gtk_widget_set_margin_start(strip, 3);
+            gtk_widget_set_margin_end(strip, 3);
+            g_object_set_data(G_OBJECT(strip), "fm-mark-color", color);
+            g_object_set_data(G_OBJECT(item), "fm-mark-color", color);
+            g_signal_connect(strip, "draw", G_CALLBACK(on_mark_strip_draw), NULL);
+            g_signal_connect(item, "activate", G_CALLBACK(on_folder_mark_set), win);
+            gtk_container_add(GTK_CONTAINER(item), strip);
+            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+            gtk_widget_show_all(item);
+        }
+    }
+#endif
     act = gtk_ui_manager_get_action(ui, "/menubar/ViewMenu/SidePane/ShowSidePane");
     gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act),
                                  (app_config->side_pane_mode & FM_SP_HIDE) == 0);
@@ -2112,13 +2150,13 @@ static void on_sort_ignore_case(GtkToggleAction* act, FmMainWin* win)
 }
 #endif
 
-/* View > Folder Marks > <color>: mark the folder of the current tab */
-static void on_folder_mark_set(GtkAction* act, FmMainWin* win)
+/* View > Folder Mark of Current Folder > <strip>: mark the folder of the current tab */
+static void on_folder_mark_set(GtkMenuItem* item, FmMainWin* win)
 {
     FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
 
     if (cwd)
-        fm_folder_marks_set(cwd, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(act), "fm-mark-idx")));
+        fm_folder_marks_set(cwd, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(item), "fm-mark-color")));
 }
 
 static void on_folder_mark_clear(GtkAction* act, FmMainWin* win)
@@ -2126,7 +2164,7 @@ static void on_folder_mark_clear(GtkAction* act, FmMainWin* win)
     FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
 
     if (cwd)
-        fm_folder_marks_set(cwd, -1);
+        fm_folder_marks_set(cwd, 0);
 }
 
 static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win)

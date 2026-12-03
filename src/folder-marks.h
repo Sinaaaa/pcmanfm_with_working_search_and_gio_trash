@@ -1,5 +1,5 @@
 /*
- *      folder-marks.h: colored marks for folders (View > Folder Marks)
+ *      folder-marks.h: colored marks for folders (View > Folder Mark of Current Folder)
  *
  *      This program is free software; you can redistribute it and/or modify
  *      it under the terms of the GNU General Public License as published by
@@ -20,32 +20,24 @@
 #ifndef __FOLDER_MARKS_H__
 #define __FOLDER_MARKS_H__
 
-#include <gtk/gtk.h>
+#include <glib.h>
 #include <libfm/fm-gtk.h>
 
 G_BEGIN_DECLS
 
-/* number of colors in the palette; a mark is an index 0..COUNT-1, -1 = none */
-#define FM_FOLDER_MARK_COUNT 8
-
-/* translated name of a color ("Pink", "Mint", ...) */
-const char* fm_folder_mark_label(int idx);
+/* A color is a guint 0x01RRGGBB; 0 means "no color / not marked". The 0x01 in
+ * the top byte only makes a black mark (0x01000000) different from none.
+ *
+ * The palette offered in the menu is the table at the top of folder-marks.c. */
+int fm_folder_marks_n_colors(void);
+guint fm_folder_marks_color(int idx);   /* palette entry idx, 0 if out of range */
 
 /* Marks are loaded from <profile dir>/folder-marks.conf on first use and
  * saved there on every change. Changing a mark emits "changed::folder_marks"
  * on the FmConfig so that every file view redraws its labels. */
 gboolean fm_folder_marks_is_empty(void);
-int fm_folder_marks_get(FmPath* path);              /* -1 if the folder is not marked */
-void fm_folder_marks_set(FmPath* path, int idx);    /* idx -1 removes the mark */
-
-#if GTK_CHECK_VERSION(3, 0, 0)
-/* Text color of a mark. The palette is pastel; on a light view background
- * a deeper tone of the same hue is returned so the label stays readable. */
-gboolean fm_folder_mark_get_rgba(int idx, gboolean dark_bg, GdkRGBA* rgba);
-
-/* small rounded color swatch for the menu, a new reference (or NULL) */
-GdkPixbuf* fm_folder_mark_swatch(int idx, int size);
-#endif
+guint fm_folder_marks_get(FmPath* path);                /* 0 if the folder is not marked */
+void fm_folder_marks_set(FmPath* path, guint color);    /* color 0 removes the mark */
 
 G_END_DECLS
 
