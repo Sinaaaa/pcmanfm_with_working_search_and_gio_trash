@@ -30,6 +30,7 @@
 #include "main-win.h"
 #include "tab-page.h"
 #include "undo.h"
+#include "folder-marks.h"
 
 #include "gseal-gtk-compat.h"
 
@@ -100,6 +101,7 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
 static void name_trunc_update(FmTabPage* page); /* shortened names at zoom level S */
 static void view_labels_update(FmTabPage* page); /* font + shortened names of the file view labels */
 static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page);
+static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
@@ -1283,6 +1285,7 @@ void fm_tab_page_destroy(GtkObject *object)
     g_debug("fm_tab_page_destroy, folder: %s",
             page->folder ? fm_path_get_basename(fm_folder_get_path(page->folder)) : "(none)");
     g_signal_handlers_disconnect_by_func(app_config, on_view_font_changed, page);
+    g_signal_handlers_disconnect_by_func(app_config, on_folder_marks_changed, page);
     free_folder(page);
     if(page->nav_history)
     {
@@ -1946,12 +1949,20 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
  * inner view (and so the renderers) on every zoom, view mode or drop rebuild,
  * therefore name_trunc_update() is called after each of those. The state that
  * was applied is remembered on the inner view widget.
+ *
+ * The same data function also colors the label of folders that carry a mark
+ * (View > Folder Marks, see folder-marks.c): only the text color of the label
+ * of that one renderer is set, nothing else of the row. So the data function
+ * is always installed; shortening is switched by the state on the inner view.
  */
 #if GTK_CHECK_VERSION(3, 0, 0)
 #define NAME_TRUNC_KEEP     15
 #define NAME_TRUNC_MAX_SIZE 44 /* icon sizes below it are level S, see zoom_level_for_size() */
 #define NAME_TRUNC_STATE    "fm-name-trunc"
 #define NAME_TRUNC_HOOKED   "fm-name-trunc-hooked"
+#define LABEL_DARK_BG       "fm-label-dark-bg"      /* on the inner view: its background is dark */
+#define LABEL_THEME_HOOKED  "fm-label-theme-hooked" /* on the inner view: "style-updated" is connected */
+#define LABEL_MARK_RGB      "fm-label-mark-rgb"     /* on a renderer: 0x01RRGGBB while the row being drawn is marked */
 
 /* the extension starts at the last '.'; folders and ".dotfiles" have none */
 static const char* name_ext_start(const char* name, gboolean is_dir)
@@ -2059,23 +2070,97 @@ static void name_trunc_install_hooks(void)
     g_object_unref(dummy);
 }
 
+/* ---- painting the mark color ----
+ *
+ * libfm's text renderer does not take the "foreground" or "markup" of
+ * GtkCellRendererText into account (the labels stayed uncolored), so the color
+ * is applied at the end instead: the "render" function of the renderer's class
+ * is wrapped (like the cell layout of ExoIconView above). For a marked row the
+ * label is drawn as usual into a temporary group, and the group is then painted
+ * in the mark color with its own alpha as the mask. That does not depend on how
+ * the renderer builds its text. Selected rows are drawn unchanged, so they keep
+ * the theme's selection colors. The wrapper is a plain pass-through for every
+ * renderer that has no LABEL_MARK_RGB set (all the other text in the program).
+ * Only the exact class of the label renderers is patched, and only once. */
+typedef void (*LabelRenderFunc)(GtkCellRenderer*, cairo_t*, GtkWidget*,
+                                const GdkRectangle*, const GdkRectangle*, GtkCellRendererState);
+static GHashTable* label_render_orig = NULL; /* GtkCellRendererClass* -> original render */
+
+static void label_cell_render(GtkCellRenderer* cell, cairo_t* cr, GtkWidget* widget,
+                              const GdkRectangle* background_area, const GdkRectangle* cell_area,
+                              GtkCellRendererState flags)
+{
+    LabelRenderFunc orig = g_hash_table_lookup(label_render_orig, GTK_CELL_RENDERER_GET_CLASS(cell));
+    guint rgb = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(cell), LABEL_MARK_RGB));
+
+    if (!orig)
+        return;
+    if (!rgb || (flags & GTK_CELL_RENDERER_SELECTED))
+    {
+        orig(cell, cr, widget, background_area, cell_area, flags);
+        return;
+    }
+    cairo_push_group(cr);
+    orig(cell, cr, widget, background_area, cell_area, flags);
+    {
+        cairo_pattern_t* label = cairo_pop_group(cr);
+
+        cairo_set_source_rgb(cr, ((rgb >> 16) & 0xff) / 255.0, ((rgb >> 8) & 0xff) / 255.0, (rgb & 0xff) / 255.0);
+        cairo_mask(cr, label);
+        cairo_pattern_destroy(label);
+    }
+}
+
+static void label_render_hook(GtkCellRenderer* r)
+{
+    GtkCellRendererClass* k = GTK_CELL_RENDERER_GET_CLASS(r);
+
+    if (!label_render_orig)
+        label_render_orig = g_hash_table_new(g_direct_hash, g_direct_equal);
+    if (!k->render || k->render == label_cell_render
+        || g_hash_table_contains(label_render_orig, k))
+        return;
+    g_hash_table_insert(label_render_orig, k, (gpointer)k->render);
+    k->render = label_cell_render;
+}
+
+/* @data: the inner view widget */
 static void name_trunc_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
                                  GtkTreeModel* model, GtkTreeIter* it, gpointer data)
 {
+    GtkWidget* view = GTK_WIDGET(data);
     FmFileInfo* fi = NULL;
-    char* shortened;
+    GdkRGBA rgba;
+    int mark = -1;
 
     /* COL_INFO is a plain pointer (not referenced) */
     gtk_tree_model_get(model, it, FM_FOLDER_MODEL_COL_INFO, &fi, -1);
     if (!fi)
         return;
-    shortened = shorten_name(fm_file_info_get_disp_name(fi), fm_file_info_is_dir(fi));
-    if (shortened)
+    if (g_object_get_data(G_OBJECT(view), NAME_TRUNC_STATE)) /* level S */
     {
-        g_object_set(cell, "text", shortened, NULL);
-        g_free(shortened);
+        char* shortened = shorten_name(fm_file_info_get_disp_name(fi), fm_file_info_is_dir(fi));
+
+        if (shortened)
+        {
+            g_object_set(cell, "text", shortened, NULL);
+            g_free(shortened);
+        }
+        /* else: keep the text the view's attribute mapping has just set */
     }
-    /* else: keep the text the view's attribute mapping has just set */
+    /* folder mark: only remembered on the renderer here; it is painted by
+       label_cell_render() below. The data function runs right before each row
+       is drawn, so the value always belongs to the row about to be rendered. */
+    if (fm_file_info_is_dir(fi) && !fm_folder_marks_is_empty())
+        mark = fm_folder_marks_get(fm_file_info_get_path(fi));
+    if (mark >= 0 && fm_folder_mark_get_rgba(mark, g_object_get_data(G_OBJECT(view), LABEL_DARK_BG) != NULL, &rgba))
+        g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB,
+                          GUINT_TO_POINTER(0x01000000u
+                                           | ((guint)(rgba.red * 255 + 0.5) << 16)
+                                           | ((guint)(rgba.green * 255 + 0.5) << 8)
+                                           | (guint)(rgba.blue * 255 + 0.5)));
+    else if (g_object_get_data(G_OBJECT(cell), LABEL_MARK_RGB))
+        g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, NULL);
 }
 
 /* The edit entry of a renderer is filled from its "text", i.e. with the
@@ -2112,23 +2197,28 @@ static void on_name_editing_started(GtkCellRenderer* cell, GtkCellEditable* edit
         g_object_unref(model);
 }
 
-/* Set (or remove) the data function on one text renderer and hook its rename entry. */
-static void name_trunc_set_cell(GtkCellLayout* layout, GtkCellRenderer* r, GtkWidget* view, gboolean want)
+/* Set the data function on one text renderer and hook its rename entry.
+ * Done once per renderer: setting a cell data function makes the icon views
+ * measure all their items again, and this is reached on every update of the
+ * view while a folder loads, which showed as flicker. */
+static gboolean label_hook_installed; /* set when a renderer was hooked just now, see name_trunc_update() */
+
+static void name_trunc_set_cell(GtkCellLayout* layout, GtkCellRenderer* r, GtkWidget* view)
 {
-    gtk_cell_layout_set_cell_data_func(layout, r, want ? name_trunc_data_func : NULL, NULL, NULL);
-    if (!g_object_get_data(G_OBJECT(r), NAME_TRUNC_HOOKED))
-    {
-        g_object_set_data(G_OBJECT(r), NAME_TRUNC_HOOKED, GINT_TO_POINTER(1));
-        g_signal_connect(r, "editing-started", G_CALLBACK(on_name_editing_started), view);
-    }
+    if (g_object_get_data(G_OBJECT(r), NAME_TRUNC_HOOKED))
+        return;
+    g_object_set_data(G_OBJECT(r), NAME_TRUNC_HOOKED, GINT_TO_POINTER(1));
+    label_render_hook(r);
+    gtk_cell_layout_set_cell_data_func(layout, r, name_trunc_data_func, view, NULL);
+    g_signal_connect(r, "editing-started", G_CALLBACK(on_name_editing_started), view);
+    label_hook_installed = TRUE;
 }
 
-/* Set (or remove) the data function on the text renderers of @layout.
- * @area: the layout's cell area when it has several text renderers (a list
+/* Set the data function on the text renderers of @layout.
+ * @only_name: the layout's cell area has several text renderers (a list
  * column); only the renderer showing the name is used then. Returns whether
  * a renderer was handled. */
-static gboolean name_trunc_apply(GtkCellLayout* layout, GtkWidget* view, gboolean want,
-                                 gboolean only_name)
+static gboolean name_trunc_apply(GtkCellLayout* layout, GtkWidget* view, gboolean only_name)
 {
     GList* cells = gtk_cell_layout_get_cells(layout), *l;
     GtkCellArea* area = only_name ? gtk_cell_layout_get_area(layout) : NULL;
@@ -2142,7 +2232,7 @@ static gboolean name_trunc_apply(GtkCellLayout* layout, GtkWidget* view, gboolea
             continue;
         if (area && gtk_cell_area_attribute_get_column(area, r, "text") != (gint)FM_FOLDER_MODEL_COL_NAME)
             continue;
-        name_trunc_set_cell(layout, r, view, want);
+        name_trunc_set_cell(layout, r, view);
         done = TRUE;
     }
     g_list_free(cells);
@@ -2196,6 +2286,37 @@ static void name_trunc_refresh_rows(GtkWidget* inner)
     gtk_widget_queue_resize(inner);
 }
 
+/* Is the view drawn on a dark background? Light label text means it is. The
+ * palette of the folder marks is pastel, which is fine on dark but too pale on
+ * light backgrounds, where a deeper tone of the same hue is used instead. */
+static gboolean label_theme_is_dark(GtkWidget* inner)
+{
+    GdkRGBA fg;
+
+    gtk_style_context_get_color(gtk_widget_get_style_context(inner), GTK_STATE_FLAG_NORMAL, &fg);
+    return (0.2126 * fg.red + 0.7152 * fg.green + 0.0722 * fg.blue) > 0.5;
+}
+
+static void on_label_style_updated(GtkWidget* inner, gpointer user_data)
+{
+    gboolean dark = label_theme_is_dark(inner);
+
+    if (dark != (g_object_get_data(G_OBJECT(inner), LABEL_DARK_BG) != NULL))
+    {
+        g_object_set_data(G_OBJECT(inner), LABEL_DARK_BG, dark ? GINT_TO_POINTER(1) : NULL);
+        gtk_widget_queue_draw(inner);
+    }
+}
+
+static void label_theme_hook(GtkWidget* inner)
+{
+    if (g_object_get_data(G_OBJECT(inner), LABEL_THEME_HOOKED))
+        return;
+    g_object_set_data(G_OBJECT(inner), LABEL_THEME_HOOKED, GINT_TO_POINTER(1));
+    g_object_set_data(G_OBJECT(inner), LABEL_DARK_BG, label_theme_is_dark(inner) ? GINT_TO_POINTER(1) : NULL);
+    g_signal_connect(inner, "style-updated", G_CALLBACK(on_label_style_updated), NULL);
+}
+
 static void name_trunc_update(FmTabPage* page)
 {
     GtkWidget* inner;
@@ -2210,29 +2331,31 @@ static void name_trunc_update(FmTabPage* page)
         return;
     want = name_trunc_wanted(page);
     was = g_object_get_data(G_OBJECT(inner), NAME_TRUNC_STATE) != NULL;
-    if (!want && !was)
-        return; /* nothing was ever set on this view */
+    label_hook_installed = FALSE;
+    label_theme_hook(inner);
+    /* the data function is needed in any case (folder marks), the shortening
+       is switched by NAME_TRUNC_STATE below */
 
     if (GTK_IS_TREE_VIEW(inner))
     {
         GList* cols = gtk_tree_view_get_columns(GTK_TREE_VIEW(inner)), *l;
 
         for (l = cols; l; l = l->next)
-            if (name_trunc_apply(GTK_CELL_LAYOUT(l->data), inner, want, TRUE))
+            if (name_trunc_apply(GTK_CELL_LAYOUT(l->data), inner, TRUE))
                 done = TRUE;
         /* could not find the name column by its attribute: use the first column */
         if (!done && cols)
-            name_trunc_apply(GTK_CELL_LAYOUT(cols->data), inner, want, FALSE);
+            done = name_trunc_apply(GTK_CELL_LAYOUT(cols->data), inner, FALSE);
         g_list_free(cols);
     }
     else if (GTK_IS_CELL_LAYOUT(inner)) /* icon, compact and thumbnail views: one text renderer */
-        done = name_trunc_apply(GTK_CELL_LAYOUT(inner), inner, want, FALSE); /* see name_trunc_install_hooks() */
+        done = name_trunc_apply(GTK_CELL_LAYOUT(inner), inner, FALSE); /* see name_trunc_install_hooks() */
     if (!done)
         return; /* nothing found: do not remember a state, try again next time */
     g_object_set_data(G_OBJECT(inner), NAME_TRUNC_STATE, want ? GINT_TO_POINTER(1) : NULL);
     if (want != was)
         name_trunc_refresh_rows(inner);
-    else
+    else if (want || label_hook_installed) /* nothing changed otherwise: no redraw */
         gtk_widget_queue_draw(inner);
 }
 
@@ -2380,7 +2503,18 @@ static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page)
     if (attached)
         name_trunc_refresh_rows(inner);
 }
+
+/* "changed::folder_marks" of app_config, connected per page: only the colors
+ * change, so a redraw is enough (the data function runs on each draw) */
+static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page)
+{
+    GtkWidget* inner = view_inner_widget(page);
+
+    if (inner)
+        gtk_widget_queue_draw(inner);
+}
 #else /* GTK 2: not supported */
+static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page) { }
 static void name_trunc_update(FmTabPage* page) { }
 static void name_trunc_install_hooks(void) { }
 static void view_font_apply(FmTabPage* page) { }
@@ -2975,6 +3109,7 @@ static void fm_tab_page_init(FmTabPage *page)
 
     name_trunc_install_hooks(); /* once; must run before the first folder view is created */
     g_signal_connect(app_config, "changed::view_font", G_CALLBACK(on_view_font_changed), page);
+    g_signal_connect(app_config, "changed::folder_marks", G_CALLBACK(on_folder_marks_changed), page);
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
 #if FM_CHECK_VERSION(1, 2, 0)

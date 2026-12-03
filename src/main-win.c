@@ -42,6 +42,7 @@
 #include "tab-page.h"
 #include "undo.h"
 #include "connect-server.h"
+#include "folder-marks.h"
 
 #include "gseal-gtk-compat.h"
 
@@ -105,6 +106,8 @@ static void on_mingle_dirs(GtkToggleAction* act, FmMainWin* win);
 static void on_sort_ignore_case(GtkToggleAction* act, FmMainWin* win);
 #endif
 static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win);
+static void on_folder_mark_set(GtkAction* act, FmMainWin* win);
+static void on_folder_mark_clear(GtkAction* act, FmMainWin* win);
 static void on_show_side_pane(GtkToggleAction* act, FmMainWin* win);
 static void on_dual_pane(GtkToggleAction* act, FmMainWin* win);
 static void on_show_toolbar(GtkToggleAction *action, FmMainWin *win);
@@ -322,6 +325,44 @@ static void update_view_menu(FmMainWin* win)
     gtk_radio_action_set_current_value(win->first_view_mode,
                                        fm_standard_view_get_mode(FM_STANDARD_VIEW(fv)));
     win->in_update = FALSE;
+}
+
+/* View > Folder Marks: the mark of the current folder is shown with a check
+ * mark behind its color, "Clear" is only usable if the folder is marked. The
+ * state is read each time the View menu is opened, so it is right for every
+ * window and tab without any bookkeeping. */
+static void update_folder_marks_menu(FmMainWin* win)
+{
+    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
+    int cur = cwd ? fm_folder_marks_get(cwd) : -1;
+    GtkAction* act;
+    int i;
+
+    act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/FolderMarks/MarkClear");
+    if (act)
+        gtk_action_set_sensitive(act, cur >= 0);
+    for (i = 0; i < FM_FOLDER_MARK_COUNT; i++)
+    {
+        char* path = g_strdup_printf("/menubar/ViewMenu/FolderMarks/Mark%d", i);
+        char* label;
+
+        act = gtk_ui_manager_get_action(win->ui, path);
+        g_free(path);
+        if (!act)
+            continue;
+        if (i == cur)
+            label = g_strdup_printf("%s  \xE2\x9C\x93", fm_folder_mark_label(i)); /* U+2713 */
+        else
+            label = g_strdup(fm_folder_mark_label(i));
+        gtk_action_set_label(act, label);
+        g_free(label);
+        gtk_action_set_sensitive(act, cwd != NULL);
+    }
+}
+
+static void on_view_menu_show(GtkWidget* menu, FmMainWin* win)
+{
+    update_folder_marks_menu(win);
 }
 
 static void update_file_menu(FmMainWin* win, FmPath *path)
@@ -975,6 +1016,36 @@ static void fm_main_win_init(FmMainWin *win)
                                        G_N_ELEMENTS(main_win_path_bar_mode_actions),
                                        0, G_CALLBACK(on_path_bar_mode), win);
 
+    /* View > Folder Marks: one action per palette color, its swatch is the menu icon */
+    {
+        int mi;
+
+        for (mi = 0; mi < FM_FOLDER_MARK_COUNT; mi++)
+        {
+            char mname[16];
+            GtkAction* mact;
+#if GTK_CHECK_VERSION(3, 0, 0)
+            GdkPixbuf* swatch;
+#endif
+
+            g_snprintf(mname, sizeof(mname), "Mark%d", mi);
+            mact = gtk_action_new(mname, fm_folder_mark_label(mi), NULL, NULL);
+#if GTK_CHECK_VERSION(3, 0, 0)
+            swatch = fm_folder_mark_swatch(mi, 16);
+            if (swatch)
+            {
+                gtk_action_set_gicon(mact, G_ICON(swatch));
+                g_object_unref(swatch);
+            }
+#endif
+            gtk_action_set_always_show_image(mact, TRUE); /* even if the theme hides menu icons */
+            g_object_set_data(G_OBJECT(mact), "fm-mark-idx", GINT_TO_POINTER(mi));
+            g_signal_connect(mact, "activate", G_CALLBACK(on_folder_mark_set), win);
+            gtk_action_group_add_action(act_grp, mact);
+            g_object_unref(mact);
+        }
+    }
+
     accel_grp = gtk_ui_manager_get_accel_group(ui);
     gtk_window_add_accel_group(GTK_WINDOW(win), accel_grp);
 
@@ -996,6 +1067,13 @@ static void fm_main_win_init(FmMainWin *win)
        is available only in 1.0.2 so just hide it */
     gtk_action_set_visible(act, FALSE);
 #endif
+    {
+        GtkWidget* view_item = gtk_ui_manager_get_widget(ui, "/menubar/ViewMenu");
+        GtkWidget* view_menu = view_item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(view_item)) : NULL;
+
+        if (view_menu)
+            g_signal_connect(view_menu, "show", G_CALLBACK(on_view_menu_show), win);
+    }
     act = gtk_ui_manager_get_action(ui, "/menubar/ViewMenu/SidePane/ShowSidePane");
     gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act),
                                  (app_config->side_pane_mode & FM_SP_HIDE) == 0);
@@ -2033,6 +2111,23 @@ static void on_sort_ignore_case(GtkToggleAction* act, FmMainWin* win)
     }
 }
 #endif
+
+/* View > Folder Marks > <color>: mark the folder of the current tab */
+static void on_folder_mark_set(GtkAction* act, FmMainWin* win)
+{
+    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
+
+    if (cwd)
+        fm_folder_marks_set(cwd, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(act), "fm-mark-idx")));
+}
+
+static void on_folder_mark_clear(GtkAction* act, FmMainWin* win)
+{
+    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
+
+    if (cwd)
+        fm_folder_marks_set(cwd, -1);
+}
 
 static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win)
 {

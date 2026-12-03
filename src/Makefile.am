@@ -11,6 +11,7 @@ bin_PROGRAMS = pcmanfm
 pcmanfm_SOURCES = \
 	pcmanfm.c \
 	app-config.c \
+	folder-marks.c \
 	main-win.c \
 	tab-page.c \
 	undo.c \
