@@ -46,6 +46,10 @@ but considering how bad it is to move/copy the wrong file by accident, I left th
 
 Opinionated changes:
 
+New feature: Folder Marks. Go into the folder you want to mark in folder view & then select the label color in
+View>Folder Mark of current folder. Thunar's marking feature is better, but without forking libfm this is already
+what I consider the limit of what's worth doing.
+
 "Extract to New Subfolder" item added to Tools menu, this way there is "Extract Here" when right clicking the file
 that will populate the working folder wantonly & in the tools menu a saner variant that makes the expected subfolder. The advantage of this once again
 that it works without patching libfm & sometimes even the wanton spamming is desired, so we get both, yay?
