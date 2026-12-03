@@ -11,7 +11,8 @@ sudo make install
 General fixes:
 
 Fixed file icons flickering when opening exorbitatnly large folders with thousands of files in them. 
-This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting a headache.
+This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting an actual headache
+from the strobing folder view. (or worse if you have some forms of epilepsy)
 
 Fixed the scroll tab getting cropped off if the window gets too thin. This is also a tradeoff, now the scrollbar is always visible, even if there is nothing to scroll. 
 
