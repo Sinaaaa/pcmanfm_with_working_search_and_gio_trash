@@ -3,10 +3,9 @@ pacman -S libfm-gtk3 libfm intltool
 ./autogen.sh
 ./configure --prefix=/usr/local --with-gtk=3
 make -j"$(nproc)"
-Launch as G_MESSAGES_DEBUG=all pcmanfm for some debug information, some of it actually new relating to drag & drop being incredibly finnicky. 
 
 
-General:
+General fixes:
 
 Fixed file icons flickering when opening exorbitatnly large folders with thousands of files in them. 
 This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting a headache.
@@ -18,15 +17,28 @@ Resizing the left pane tends to be occasionally very laggy even on a fairly beef
 If you rename a file it stays selected now. (hopefully) This is probably not very opiniated, but 
 I do understand -now- why many FMs are not doing it. 
 
+There is a new "File view font" option in preferences. The point of this is that libfm's file view is very buggy when it comes to
+calculating the text label's bounding box and cuts off file label strings endings & bottoms a lot.
+Now with this setting you can change the font for the file view only potentially very strongly mitigating this problem & to do so
+you don't have change your entire GTK system theme. Though currently in the 'S' viewing size no font choice is likely to be enough, 
+outside of extreme choices. Firacode non-mono fonts at 11px seem to work well, but there are others too. 
+
+Fixed Signal Messenger & other electron apps not accepting DnD drops. This is not related to the Wayland
+mitigations explained below, merely now -upon a drop- the target app does not get a text target option offered in the uri list.
+This confuses electron apps & to me it seems like it's not very relevant in every day use. I have not tested this, but 
+I expect this is likely to break dropping a file into a terminal window -assuming it ever worked- but I have never used my computer that way.
+
 Wayland:
 
-Fixed -or at least largely mitigated- drag and drop breaking pcmanfm. (this happens with vanilla pcmanfm on wayland)
-
-On Wayland if you move a file & the target already exists -both the original & my forked- pcmanfm will open two! popups simultanously. I have no plans to fix this currently, but from now on when I see people in linuxquestions recommending 
-pcmanfm I may tell them about them having to add WM rules to deal with this. The issue with the simul popups is that their order comes in randomly,
-so the situation in which the one you want to actually click is under the one you shouldn't click is very plausible. 
+Fixed -or at least largely mitigated- drag and drop breaking pcmanfm, or moving/copying the wrong file from a stale drag.
+(this happens with vanilla pcmanfm on wayland) Even armed with ChatGPT working this out had been quite challening & if you end up 
+using my fork, then I suggest testing how well drag and drop works for you, before trusting this app at all.
 
 Opinionated changes:
+
+"Extract to New Subfolder" item added to Tools menu, this way there is "Extract Here" when right clicking the file
+that will populate the working folder wantonly & in the tools menu a saner variant that makes the expected subfolder. The advantage of this once again
+that it works without patching libfm & sometimes even the wanton spamming is desired, so we get both, yay?
 
 Reguar search: ctrl+j "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisks are especially taken into consideration.
  ctrl+f is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.
