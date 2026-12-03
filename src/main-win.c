@@ -1097,7 +1097,9 @@ static void fm_main_win_init(FmMainWin *win)
             GtkWidget* strip = gtk_drawing_area_new();
             gpointer color = GUINT_TO_POINTER(fm_folder_marks_color(mi));
 
-            gtk_widget_set_size_request(strip, 160, 14); /* about 20 characters wide; it grows with the menu */
+            gtk_widget_set_size_request(strip, 172, 14);
+            gtk_widget_set_halign(strip, GTK_ALIGN_START);
+            gtk_widget_set_hexpand(strip, FALSE);
             gtk_widget_set_margin_top(strip, 2);
             gtk_widget_set_margin_bottom(strip, 2);
             gtk_widget_set_margin_start(strip, 3);

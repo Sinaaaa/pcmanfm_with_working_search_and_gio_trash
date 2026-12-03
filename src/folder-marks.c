@@ -47,12 +47,12 @@
 static const char* const mark_palette[] =
 {
     "9b6414",
-    "871ED0",
-    "72232A",
-    "0E853C",
+    "c790ed",
+    "DF0824",
+    "2db59f",
     "2C74D8",
     "5C82B7",
-    "C0A21D",
+    "e3c22f",
     "77E0DD",
     "E0C677",
     "FF4C00",
