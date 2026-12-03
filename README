@@ -37,6 +37,9 @@ Wayland:
 Fixed -or at least largely mitigated- drag and drop breaking pcmanfm, or moving/copying the wrong file from a stale drag.
 (this happens with vanilla pcmanfm on wayland) Even armed with ChatGPT working this out had been quite challening & if you end up 
 using my fork, then I suggest testing how well drag and drop works for you, before trusting this app at all.
+There is a 5s timer on drops now, this is just a catchall emergency measure that shouldn't really pop up now from actual stale drops, 
+but considering how bad it is to move/copy the wrong file by accident, I left this in. I think a normal human can finish a DnD in 
+5 seconds. 
 
 Opinionated changes:
 
