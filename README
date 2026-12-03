@@ -1,8 +1,11 @@
-I use Arch BTW:
+I use Arch BTW dependencies: (you can figure this out on your own on Debian or whatever)
 pacman -S libfm-gtk3 libfm intltool
+
+After git cloning, cd into the pcmanfm_with_working_search_and_gio_trash folder & then run:
 ./autogen.sh
 ./configure --prefix=/usr/local --with-gtk=3
 make -j"$(nproc)"
+sudo make install
 
 
 General fixes:
