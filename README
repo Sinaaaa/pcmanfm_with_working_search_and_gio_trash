@@ -14,6 +14,8 @@ Fixed file icons flickering when opening exorbitatnly large folders with thousan
 This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting an actual headache
 from the strobing folder view. (or worse if you have some forms of epilepsy)
 
+Trashing is now using gio-trash. The advantage of this is that it actually works with BTRFS.
+
 Fixed the scroll tab getting cropped off if the window gets too thin. This is also a tradeoff, now the scrollbar is always visible, even if there is nothing to scroll. 
 
 Resizing the left pane tends to be occasionally very laggy even on a fairly beefy computer, so to fix this now this resizing action is by the wire. (wireframe resize, but it's just a line really) 
