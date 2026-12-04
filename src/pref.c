@@ -840,6 +840,8 @@ extern gboolean fm_startup_veil; /* app-config.c */
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern char* fm_menubar_font;
+extern char* fm_location_font;
+extern gint fm_toolbar_icon_size;
 extern gint fm_statusbar_height;
 
 static GtkWidget* find_vbox(GtkWidget* w)
@@ -985,6 +987,41 @@ static void on_menu_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
     fm_config_emit_changed(fm_config, "menubar_style");
 }
 
+/* location bar font: the theme's while none is chosen */
+static void on_location_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
+{
+    char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
+
+    g_free(fm_location_font);
+    fm_location_font = (font && *font) ? g_strdup(font) : NULL;
+    g_free(font);
+    gtk_widget_set_sensitive(reset_btn, fm_location_font != NULL);
+    fm_config_emit_changed(fm_config, "toolbar_style");
+}
+
+static void on_location_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
+{
+    char* def = menu_font_default_name();
+
+    g_free(fm_location_font);
+    fm_location_font = NULL;
+    if (def)
+    {
+        g_signal_handlers_block_by_func(btn, on_location_font_set, reset_btn);
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_signal_handlers_unblock_by_func(btn, on_location_font_set, reset_btn);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "toolbar_style");
+}
+
+static void on_toolbar_icon_size_set(GtkSpinButton* spin, gpointer unused)
+{
+    fm_toolbar_icon_size = gtk_spin_button_get_value_as_int(spin);
+    fm_config_emit_changed(fm_config, "toolbar_style");
+}
+
 /* applies to the next click on a button (and to new windows) */
 static void on_zoom_size_set(GtkSpinButton* spin, gpointer idx)
 {
@@ -1074,6 +1111,48 @@ static void init_status_and_zoom_rows(GtkBuilder* builder)
     gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
     gtk_widget_set_tooltip_text(btn, _("0: as small as the font allows"));
     g_signal_connect(btn, "value-changed", G_CALLBACK(on_status_height_set), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* font of the location bar */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("_Location bar font:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_font_button_new();
+    gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the location bar"));
+    gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use the system font"));
+    if (fm_location_font && fm_location_font[0])
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), fm_location_font);
+    else if ((def = menu_font_default_name()))
+    {
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(reset, fm_location_font && fm_location_font[0]);
+    g_signal_connect(btn, "font-set", G_CALLBACK(on_location_font_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_location_font_reset), btn);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* size of the toolbar icons (new tab, back, up, go, ...) and of the S/M/XL/XXL buttons */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("_Toolbar icon size (px):"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_spin_button_new_with_range(0, 64, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(btn), fm_toolbar_icon_size);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    gtk_widget_set_tooltip_text(btn, _("0: the size of the theme"));
+    g_signal_connect(btn, "value-changed", G_CALLBACK(on_toolbar_icon_size_set), NULL);
     gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
     gtk_widget_set_margin_top(row, 6);

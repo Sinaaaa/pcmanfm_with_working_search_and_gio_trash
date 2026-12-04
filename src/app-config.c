@@ -36,6 +36,8 @@ gboolean fm_startup_veil = FALSE;
 gint fm_zoom_sizes[4] = { 24, 64, 128, 192 };
 char* fm_statusbar_font = NULL;
 gint fm_statusbar_height = 0;
+char* fm_location_font = NULL; /* font of the location bar; NULL = the theme's */
+gint fm_toolbar_icon_size = 0; /* pixel size of the toolbar icons and size buttons; 0 = the theme's */
 char* fm_menubar_font = NULL; /* font of the menu titles (File, Edit, ...); NULL = the theme's */
 
 #include <libfm/fm-gtk.h>
@@ -533,6 +535,9 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_statusbar_height = 0;
     g_free(fm_menubar_font);
     fm_menubar_font = NULL;
+    g_free(fm_location_font);
+    fm_location_font = NULL;
+    fm_toolbar_icon_size = 0;
     cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
@@ -741,6 +746,16 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
         }
         fm_key_file_get_int(kf, "ui", "statusbar_height", &fm_statusbar_height);
         fm_statusbar_height = CLAMP(fm_statusbar_height, 0, 100);
+        sf = g_key_file_get_string(kf, "ui", "location_font", NULL);
+        if (sf)
+        {
+            g_free(fm_location_font);
+            fm_location_font = sf[0] ? sf : NULL;
+            if (!sf[0])
+                g_free(sf);
+        }
+        fm_key_file_get_int(kf, "ui", "toolbar_icon_size", &fm_toolbar_icon_size);
+        fm_toolbar_icon_size = CLAMP(fm_toolbar_icon_size, 0, 64);
         sf = g_key_file_get_string(kf, "ui", "menubar_font", NULL);
         if (sf)
         {
@@ -1262,6 +1277,9 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);
         if (fm_statusbar_font && fm_statusbar_font[0])
             g_string_append_printf(buf, "statusbar_font=%s\n", fm_statusbar_font);
+        if (fm_location_font && fm_location_font[0])
+            g_string_append_printf(buf, "location_font=%s\n", fm_location_font);
+        g_string_append_printf(buf, "toolbar_icon_size=%d\n", fm_toolbar_icon_size);
         if (fm_menubar_font && fm_menubar_font[0])
             g_string_append_printf(buf, "menubar_font=%s\n", fm_menubar_font);
         g_string_append_printf(buf, "media_in_new_tab=%d\n", cfg->media_in_new_tab);

@@ -54,6 +54,8 @@ extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern gint fm_statusbar_height;
 extern char* fm_menubar_font;
+extern char* fm_location_font;
+extern gint fm_toolbar_icon_size;
 
 #if GTK_CHECK_VERSION(3, 0, 0)
 static void fm_main_win_destroy(GtkWidget *object);
@@ -1117,6 +1119,203 @@ static void menubar_style_init(GtkWidget *win)
     menubar_style_reload();
 }
 
+/* ---- tool bar: location bar font and padding, size of the icons ----
+ *
+ * The location entry and the path bar carry the class "fm-location", the four
+ * size buttons (S, M, XL, XXL) the class "fm-zoom-label". The icons of the
+ * tool buttons are GtkImages whose pixel size is set; 0 leaves them to the
+ * theme. The text of the size buttons follows with 60% of the icon size plus 3px. */
+static GtkCssProvider *toolbar_provider = NULL;
+
+static void toolbar_style_reload(void)
+{
+    char *font, *css, *zoom = NULL;
+
+    if (!toolbar_provider)
+        return;
+    font = font_to_css(fm_location_font, 0); /* no font set: the theme's */
+    /* the size buttons (S, M, XL, XXL) take the font of the location bar; their
+     * size follows the icon size, and their buttons shrink with it */
+    if (fm_toolbar_icon_size > 0)
+        zoom = g_strdup_printf(".fm-zoom-label {%s font-size: %dpx; }"
+                               "toolbar button {"
+                               "  padding: 1px 3px;"
+                               "  margin: 0px;"
+                               "  min-width: 0px;"
+                               "  min-height: 0px;"
+                               "}",
+                               font, MAX(7, fm_toolbar_icon_size * 6 / 10 + 3)); /* 60% of the icon size, plus 3px */
+    else
+        zoom = g_strdup_printf(".fm-zoom-label {%s}", font);
+    css = g_strdup_printf(".fm-location {%s}"
+                          "entry.fm-location {"
+                          "  padding-top: 1px;"
+                          "  padding-bottom: 1px;"
+                          "  margin-top: 0px;"
+                          "  margin-bottom: 0px;"
+                          "  min-height: 0px;"
+                          "}"
+                          ".fm-location button {"
+                          "  padding-top: 0px;"
+                          "  padding-bottom: 0px;"
+                          "  min-height: 0px;"
+                          "}"
+                          "%s", font, zoom ? zoom : "");
+    gtk_css_provider_load_from_data(toolbar_provider, css, -1, NULL);
+    g_free(css);
+    g_free(font);
+    g_free(zoom);
+}
+
+/* an icon size of N x N pixels (registered once per N) */
+static GtkIconSize toolbar_icon_size_enum(int px)
+{
+    char name[32];
+    GtkIconSize s;
+
+    g_snprintf(name, sizeof(name), "fm-toolbar-%d", px);
+    s = gtk_icon_size_from_name(name);
+    return s != GTK_ICON_SIZE_INVALID ? s : gtk_icon_size_register(name, px, px);
+}
+
+/* Stock images take the nearest icon of the theme without scaling it, so a
+ * stock icon is swapped for its themed (symbolic) name, which obeys the pixel
+ * size; the stock id is kept to put it back when the size is reset to 0. */
+#define TOOLBAR_ORIG_STOCK "fm-toolbar-orig-stock"
+#define TOOLBAR_ORIG_SIZE  "fm-toolbar-orig-size" /* GtkIconSize + 1 */
+
+static const char *toolbar_stock_icon(const char *stock, GtkWidget *w)
+{
+    gboolean rtl = gtk_widget_get_direction(w) == GTK_TEXT_DIR_RTL;
+
+    if (g_strcmp0(stock, GTK_STOCK_GO_BACK) == 0)
+        return rtl ? "go-next" : "go-previous";
+    if (g_strcmp0(stock, GTK_STOCK_GO_FORWARD) == 0)
+        return rtl ? "go-previous" : "go-next";
+    if (g_strcmp0(stock, GTK_STOCK_GO_UP) == 0)
+        return "go-up";
+    if (g_strcmp0(stock, GTK_STOCK_GO_DOWN) == 0)
+        return "go-down";
+    if (g_strcmp0(stock, GTK_STOCK_JUMP_TO) == 0)
+        return "go-jump";
+    return NULL;
+}
+
+static void toolbar_set_image_size(GtkWidget *w, gpointer data)
+{
+    int px = GPOINTER_TO_INT(data); /* -1: back to the theme's size */
+
+    if (GTK_IS_ARROW(w)) /* an arrow draws itself at the size it is given */
+    {
+        gtk_widget_set_size_request(w, px > 0 ? px : -1, px > 0 ? px : -1);
+        return;
+    }
+    if (GTK_IS_IMAGE(w))
+    {
+        GtkImage *img = GTK_IMAGE(w);
+        gchar *stock = NULL;
+        GtkIconSize cur;
+        const char *orig;
+
+        if (gtk_image_get_storage_type(img) == GTK_IMAGE_STOCK)
+        {
+            gtk_image_get_stock(img, &stock, &cur);
+            if (stock && !g_object_get_data(G_OBJECT(img), TOOLBAR_ORIG_STOCK))
+            {
+                g_object_set_data_full(G_OBJECT(img), TOOLBAR_ORIG_STOCK, g_strdup(stock), g_free);
+                g_object_set_data(G_OBJECT(img), TOOLBAR_ORIG_SIZE, GINT_TO_POINTER((int)cur + 1));
+            }
+        }
+        orig = g_object_get_data(G_OBJECT(img), TOOLBAR_ORIG_STOCK);
+        if (px > 0)
+        {
+            if (orig)
+            {
+                const char *name = toolbar_stock_icon(orig, w);
+
+                if (name)
+                {
+                    GtkIconTheme *theme = gtk_icon_theme_get_default();
+                    char *sym = g_strconcat(name, "-symbolic", NULL);
+
+                    gtk_image_set_from_icon_name(img, gtk_icon_theme_has_icon(theme, sym) ? sym : name,
+                                                 GTK_ICON_SIZE_SMALL_TOOLBAR);
+                    g_free(sym);
+                }
+                else /* no themed name known: at least ask for the size */
+                    gtk_image_set_from_stock(img, orig, toolbar_icon_size_enum(px));
+            }
+            gtk_image_set_pixel_size(img, px);
+        }
+        else
+        {
+            if (orig)
+                gtk_image_set_from_stock(img, orig,
+                                         (GtkIconSize)(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(img), TOOLBAR_ORIG_SIZE)) - 1));
+            gtk_image_set_pixel_size(img, -1);
+        }
+    }
+    else if (GTK_IS_CONTAINER(w))
+        gtk_container_forall(GTK_CONTAINER(w), toolbar_set_image_size, data);
+}
+
+static void toolbar_apply_icon_size(FmMainWin *win)
+{
+    int i, n;
+
+    if (!win->toolbar)
+        return;
+    /* The toolbar's own icon size is what the buttons use whenever they build
+     * their images again, so set it, too (this is what main-win.c sets to
+     * SMALL_TOOLBAR at start). */
+    gtk_toolbar_set_icon_size(win->toolbar,
+                              fm_toolbar_icon_size > 0 ? toolbar_icon_size_enum(fm_toolbar_icon_size)
+                                                       : GTK_ICON_SIZE_SMALL_TOOLBAR);
+    n = gtk_toolbar_get_n_items(win->toolbar);
+    for (i = 0; i < n; i++)
+    {
+        GtkToolItem *item = gtk_toolbar_get_nth_item(win->toolbar, i);
+
+        /* every item but the one with the location bar (the history button is
+         * not a GtkToolButton) */
+        if (!win->location || !gtk_widget_is_ancestor(GTK_WIDGET(win->location), GTK_WIDGET(item)))
+            toolbar_set_image_size(GTK_WIDGET(item), GINT_TO_POINTER(fm_toolbar_icon_size > 0 ? fm_toolbar_icon_size : -1));
+    }
+}
+
+static gboolean toolbar_apply_icon_size_idle(gpointer data)
+{
+    FmMainWin *win = FM_MAIN_WIN(data);
+
+    toolbar_apply_icon_size(win);
+    g_object_unref(win);
+    return FALSE;
+}
+
+static void toolbar_style_init(FmMainWin *win)
+{
+    GdkScreen *screen = gtk_widget_get_screen(GTK_WIDGET(win));
+
+    if (!toolbar_provider && screen)
+    {
+        toolbar_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(
+            screen,
+            GTK_STYLE_PROVIDER(toolbar_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER);
+    }
+    gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->location)), "fm-location");
+    gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->path_bar)), "fm-location");
+    toolbar_style_reload();
+}
+
+/* "changed::toolbar_style" (Preferences > Display) */
+static void on_toolbar_style_changed(FmAppConfig *cfg, FmMainWin *win)
+{
+    toolbar_style_reload();
+    toolbar_apply_icon_size(win);
+}
+
 /* "changed::menubar_style" (Preferences > Display) */
 static void on_menubar_style_changed(FmAppConfig *cfg, FmMainWin *win)
 {
@@ -1488,6 +1687,9 @@ static void fm_main_win_init(FmMainWin *win)
     gtk_box_pack_start(pathbox, GTK_WIDGET(win->location), TRUE, TRUE, 0);
     gtk_box_pack_start(pathbox, GTK_WIDGET(win->path_bar), TRUE, TRUE, 0);
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+    toolbar_style_init(win);
+#endif
     toolitem = (GtkToolItem*)gtk_tool_item_new();
     gtk_container_add(GTK_CONTAINER(toolitem), GTK_WIDGET(pathbox));
     gtk_tool_item_set_expand(toolitem, TRUE);
@@ -1508,7 +1710,12 @@ static void fm_main_win_init(FmMainWin *win)
             
             gtk_tool_button_set_label(GTK_TOOL_BUTTON(btn), labels[i]);
             
-            gtk_tool_button_set_icon_widget(GTK_TOOL_BUTTON(btn), gtk_label_new(labels[i]));
+            {
+                GtkWidget* zl = gtk_label_new(labels[i]);
+
+                gtk_style_context_add_class(gtk_widget_get_style_context(zl), "fm-zoom-label");
+                gtk_tool_button_set_icon_widget(GTK_TOOL_BUTTON(btn), zl);
+            }
             gtk_tool_item_set_tooltip_text(btn, i == 0 ? _("Small icons") :
                                                 i == 1 ? _("Medium icons") :
                                                 i == 2 ? _("Extra large icons") :
@@ -1521,6 +1728,11 @@ static void fm_main_win_init(FmMainWin *win)
         }
         g_object_set_data_full(G_OBJECT(win), "fm-zoom-buttons", buttons, g_free);
     }
+#if GTK_CHECK_VERSION(3, 0, 0)
+    toolbar_apply_icon_size(win);
+    g_idle_add(toolbar_apply_icon_size_idle, g_object_ref(win)); /* again once everything is shown */
+    g_signal_connect(app_config, "changed::toolbar_style", G_CALLBACK(on_toolbar_style_changed), win);
+#endif
     g_signal_connect(app_config, "changed::toolsbar",
                      G_CALLBACK(on_toolsbar_changed), win);
 
@@ -1622,6 +1834,7 @@ static void fm_main_win_destroy(GtkObject *object)
 #if GTK_CHECK_VERSION(3, 0, 0)
         g_signal_handlers_disconnect_by_func(app_config, on_statusbar_style_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_menubar_style_changed, win);
+        g_signal_handlers_disconnect_by_func(app_config, on_toolbar_style_changed, win);
 #endif
         g_signal_handlers_disconnect_by_func(app_config, on_always_show_tabs_changed, win);
 

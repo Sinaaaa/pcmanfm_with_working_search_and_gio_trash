@@ -2645,12 +2645,50 @@ static GtkTreeView* side_pane_view(FmTabPage* page)
     return found ? GTK_TREE_VIEW(found) : NULL;
 }
 
+/* the "Places" / "Directory Tree" label of the pane's title bar: the first
+ * label outside of the scrolled window */
+static void side_find_title_label(GtkWidget* w, gpointer data)
+{
+    GtkWidget** found = data;
+
+    if (*found || GTK_IS_SCROLLED_WINDOW(w) || GTK_IS_TREE_VIEW(w))
+        return;
+    if (GTK_IS_LABEL(w))
+    {
+        *found = w;
+        return;
+    }
+    if (GTK_IS_CONTAINER(w))
+        gtk_container_forall(GTK_CONTAINER(w), side_find_title_label, data);
+}
+
+#define SIDE_TITLE_ATTACHED "fm-side-title-font"
+
+/* give the title the font of the side pane rows (the provider is shared, so a
+ * change of the setting restyles it, too) */
+static void side_title_font_attach(FmTabPage* page)
+{
+    GtkWidget* label = NULL;
+
+    if (!page->side_pane)
+        return;
+    side_find_title_label(GTK_WIDGET(page->side_pane), &label);
+    if (!label || g_object_get_data(G_OBJECT(label), SIDE_TITLE_ATTACHED))
+        return;
+    side_font_reload();
+    g_object_set_data(G_OBJECT(label), SIDE_TITLE_ATTACHED, GINT_TO_POINTER(1));
+    gtk_style_context_add_provider(gtk_widget_get_style_context(label),
+                                   GTK_STYLE_PROVIDER(side_font_provider),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
 static void side_pane_labels_update(FmTabPage* page)
 {
     GtkTreeView* view = side_pane_view(page);
     GList* cols, *l;
     gboolean hooked = FALSE;
 
+    side_title_font_attach(page);
     if (!view)
         return;
     if (!g_object_get_data(G_OBJECT(view), SIDE_FONT_ATTACHED)) /* once per tree view */
@@ -2709,6 +2747,7 @@ static void on_side_font_changed(FmAppConfig* cfg, FmTabPage* page)
     GtkTreeView* view = side_pane_view(page);
 
     side_font_reload();
+    side_title_font_attach(page);
     if (!view)
         return;
     side_pane_labels_update(page); /* attaches the provider if this view did not have it yet */

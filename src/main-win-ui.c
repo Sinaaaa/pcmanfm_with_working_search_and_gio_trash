@@ -21,6 +21,11 @@
  *      MA 02110-1301, USA.
  */
 
+/* icon of the "Go" button right of the location bar: a right pointing arrow.
+ * Other ideas: "media-playback-start-symbolic" (a triangle), "go-jump-symbolic" */
+#define FM_GO_BUTTON_ICON "go-next-symbolic"
+
+
 /* this file is included by main-win.c */
 
 static const char main_menu_xml[] =
@@ -256,7 +261,7 @@ static GtkActionEntry main_win_actions[]=
         {"Network", GTK_STOCK_NETWORK, N_("Net_work"), NULL, N_("Go to list of places on the network"), G_CALLBACK(on_go_network)},
         {"Location", GTK_STOCK_JUMP_TO, N_("_Go to Location..."), "<Ctrl>L", NULL, G_CALLBACK(on_location)},
         {"Connect", NULL, N_("_Connect to Server..."), NULL, N_("Open a window to choose remote folder location"), G_CALLBACK(on_go_connect)},
-        {"Go", GTK_STOCK_JUMP_TO, NULL, NULL, N_("Go to the path in the location bar"), G_CALLBACK(on_go)},
+        {"Go", FM_GO_BUTTON_ICON, NULL, NULL, N_("Go to the path in the location bar"), G_CALLBACK(on_go)},
     {"BookmarksMenu", NULL, N_("_Bookmarks"), NULL, NULL, NULL},
         {"AddBookmark", GTK_STOCK_ADD, N_("_Add to Bookmarks..."), "<Ctrl>D", N_("Add current folder to bookmarks list"), G_CALLBACK(on_add_bookmark)},
     {"ToolMenu", NULL, N_("Too_ls"), NULL, NULL, NULL},
