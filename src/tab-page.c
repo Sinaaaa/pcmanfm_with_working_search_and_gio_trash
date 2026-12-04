@@ -39,6 +39,8 @@
 #include <string.h>
 #include <fnmatch.h>
 
+#define SIDE_PANE_WIDTH 123 /* WIDTH OF THE LEFT LOCATION PANE */
+
 /* Additional entries for FmFileMenu popup */
 /* it is also used for FmSidePane context menu popup */
 static const char folder_menu_xml[]=
@@ -3181,6 +3183,18 @@ typedef struct
 
 #define PANED_GUIDE_WIDTH 3
 
+static void set_initial_paned_position(GtkWidget *widget,
+                                       GtkAllocation *allocation,
+                                       gpointer data)
+{
+    g_signal_handlers_disconnect_by_func(
+        widget, set_initial_paned_position, data);
+
+    gtk_paned_set_position(GTK_PANED(widget), GPOINTER_TO_INT(data));
+}
+
+
+
 /* x of the guide line (left edge) in the widget's coordinates */
 static gint _paned_guide_x(GtkWidget *w, gint pos)
 {
@@ -3296,6 +3310,7 @@ static void fm_tab_page_init(FmTabPage *page)
 #endif
     /* TODO: add a close button to side pane */
     gtk_paned_add1(paned, GTK_WIDGET(page->side_pane));
+    gtk_paned_set_position(paned, SIDE_PANE_WIDTH);
     focus_chain = g_list_prepend(focus_chain, page->side_pane);
 
     /* setup initial view mode for the tab from configuration */
@@ -3315,6 +3330,9 @@ static void fm_tab_page_init(FmTabPage *page)
     page->views = GTK_BOX(gtk_hbox_new(TRUE, 4));
     gtk_box_pack_start(page->views, view_pane_new(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
+    g_signal_connect(page, "size-allocate",
+        G_CALLBACK(set_initial_paned_position),
+        GINT_TO_POINTER(SIDE_PANE_WIDTH));
     /* rebuild the view after a drag-and-drop ends; see schedule_drop_rebuild() */
     _attach_drag_end(GTK_WIDGET(page->views), page);    
     focus_chain = g_list_prepend(focus_chain, page->views);
