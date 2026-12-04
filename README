@@ -46,9 +46,10 @@ but considering how bad it is to move/copy the wrong file by accident, I left th
 
 Opinionated changes:
 
-New feature: Folder Marks. Go into the folder you want to mark in folder view & then select the label color in
-View>Folder Mark of current folder. Thunar's marking feature is better, but without forking libfm this is already
-what I consider the limit of what's worth doing.
+Added View > Marking of the selected file. This will mark files via their file name label,
+this information is stored in ~/.config/pcmanfm/default/marks.conf & the scrub option will check if all saved files on
+this list still exist & will delete the entries that don't. (files marked in network folders, thumb drives etc are going to be
+cleared from the list if not mounted / connected)
 
 "Extract to New Subfolder" item added to Tools menu, this way there is "Extract Here" when right clicking the file
 that will populate the working folder wantonly & in the tools menu a saner variant that makes the expected subfolder. The advantage of this once again
