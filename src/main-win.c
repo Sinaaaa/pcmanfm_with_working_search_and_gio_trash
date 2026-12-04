@@ -981,7 +981,7 @@ static void shrink_statusbar_now(FmMainWin *win)
         "  border-top-width: 0px;"
         "  border-bottom-width: 0px;"
         "  min-height: 1px;"
-        "  font-size: 8pt;"
+        "  font-size: 9pt;"
         "}";
     const char *screen_css =
         ".compact-statusbar,"
@@ -994,7 +994,7 @@ static void shrink_statusbar_now(FmMainWin *win)
         "  border-width: 0px;"
         "  min-height: 0px;"
         "  min-width: 0px;"
-        "  font-size: 8pt;"
+        "  font-size: 9pt;"
         "}";
     GtkWidget *parent;
 
