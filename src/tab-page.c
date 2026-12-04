@@ -1623,6 +1623,8 @@ static gboolean fm_tab_page_path_filter(FmFileInfo *file, gpointer user_data)
  * laid out and drawn, just not seen) until a moment after its folder has
  * finished loading, or at the latest after VEIL_TIMEOUT_MS. GTK draws widget
  * opacity itself: no compositor is needed. Later tabs are not veiled. */
+extern gboolean fm_startup_veil; /* app-config.c */
+
 #if GTK_CHECK_VERSION(3, 8, 0)
 #define VEIL_KEY        "fm-startup-veil"
 #define VEIL_SETTLE_MS  120   /* after finish-loading: time for the rebuild to happen */
@@ -1646,7 +1648,7 @@ static void veil_apply(FmTabPage* page)
 {
     static gboolean used = FALSE;
 
-    if (used) /* only the first tab of the process */
+    if (!fm_startup_veil || used) /* off by default; only the first tab of the process */
         return;
     used = TRUE;
     g_object_set_data(G_OBJECT(page), VEIL_KEY, GINT_TO_POINTER(1));

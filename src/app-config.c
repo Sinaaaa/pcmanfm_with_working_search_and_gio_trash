@@ -26,6 +26,10 @@
 
 #include "app-config.h"
 
+/* "Startup flicker mitigation" (Preferences > Advanced): keep the first file
+ * view invisible until it has settled, see the startup veil in tab-page.c */
+gboolean fm_startup_veil = FALSE;
+
 #include <libfm/fm-gtk.h>
 #include <stdio.h>
 #include <string.h>
@@ -514,6 +518,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     cfg->desktop_section.desktop_fg.red = cfg->desktop_section.desktop_fg.green = cfg->desktop_section.desktop_fg.blue = 65535;
     cfg->win_width = 640;
     cfg->win_height = 480;
+    fm_startup_veil = FALSE;
     cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
@@ -709,6 +714,7 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_key_file_get_bool(kf, "ui", "maximized", &cfg->maximized);
 
     fm_key_file_get_int(kf, "ui", "splitter_pos", &cfg->splitter_pos);
+    fm_key_file_get_bool(kf, "ui", "startup_veil", &fm_startup_veil);
 
     fm_key_file_get_bool(kf, "ui", "media_in_new_tab", &cfg->media_in_new_tab);
     fm_key_file_get_bool(kf, "ui", "desktop_folder_new_win", &cfg->desktop_folder_new_win);
@@ -1207,6 +1213,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         if (cfg->maximized)
             g_string_append(buf, "maximized=1\n");
         g_string_append_printf(buf, "splitter_pos=%d\n", cfg->splitter_pos);
+        g_string_append_printf(buf, "startup_veil=%d\n", fm_startup_veil);
         g_string_append_printf(buf, "media_in_new_tab=%d\n", cfg->media_in_new_tab);
         g_string_append_printf(buf, "desktop_folder_new_win=%d\n", cfg->desktop_folder_new_win);
         g_string_append_printf(buf, "change_tab_on_drop=%d\n", cfg->change_tab_on_drop);

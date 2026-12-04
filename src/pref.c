@@ -836,6 +836,61 @@ static void on_side_width_set(GtkSpinButton* spin, gpointer unused)
     fm_config_emit_changed(fm_config, "splitter_pos"); /* tab pages move their divider */
 }
 
+extern gboolean fm_startup_veil; /* app-config.c */
+
+static GtkWidget* find_vbox(GtkWidget* w)
+{
+    GList *children, *l;
+    GtkWidget* res = NULL;
+
+    if (GTK_IS_BOX(w) && gtk_orientable_get_orientation(GTK_ORIENTABLE(w)) == GTK_ORIENTATION_VERTICAL)
+        return w;
+    if (!GTK_IS_CONTAINER(w))
+        return NULL;
+    children = gtk_container_get_children(GTK_CONTAINER(w));
+    for (l = children; l && !res; l = l->next)
+        res = find_vbox(GTK_WIDGET(l->data));
+    g_list_free(children);
+    return res;
+}
+
+static void on_startup_veil_toggled(GtkToggleButton* btn, gpointer unused)
+{
+    fm_startup_veil = gtk_toggle_button_get_active(btn);
+}
+
+/* "Startup flicker mitigation" check box at the end of the Advanced tab */
+static void init_startup_veil_row(GtkBuilder* builder)
+{
+    GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
+    GtkWidget *box = NULL, *btn;
+    int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
+
+    for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
+    {
+        GtkWidget* page = gtk_notebook_get_nth_page(nb, i);
+        const char* text = gtk_notebook_get_tab_label_text(nb, page);
+
+        if (text && (g_strcmp0(text, _("Advanced")) == 0 || g_strcmp0(text, "Advanced") == 0))
+            box = find_vbox(page);
+    }
+    if (!box && n > 0)
+        box = find_vbox(gtk_notebook_get_nth_page(nb, n - 1));
+    if (!box)
+    {
+        g_warning("pref: no place found for the startup flicker option");
+        return;
+    }
+    btn = gtk_check_button_new_with_mnemonic(_("Startup _flicker mitigation"));
+    gtk_widget_set_tooltip_text(btn, _("Keep the first file view hidden until it has settled after startup. "
+                                       "Helps on slow computers, can look worse on fast ones."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), fm_startup_veil);
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_startup_veil_toggled), NULL);
+    gtk_widget_set_margin_top(btn, 6);
+    gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
+    gtk_widget_show(btn);
+}
+
 static void init_side_font_row(GtkBuilder* builder)
 {
     GObject* anchor = gtk_builder_get_object(builder, "si_unit");
@@ -908,6 +963,7 @@ static void init_side_font_row(GtkBuilder* builder)
 #else
 static void init_view_font_row(GtkBuilder* builder) { }
 static void init_side_font_row(GtkBuilder* builder) { }
+static void init_startup_veil_row(GtkBuilder* builder) { }
 #endif
 
 void fm_edit_preference( GtkWindow* parent, int page )
@@ -1013,6 +1069,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
 
         init_view_font_row(builder);
         init_side_font_row(builder); /* the row below it */
+        init_startup_veil_row(builder);
 
         /* 'Layout' tab */
         INIT_BOOL(builder, FmAppConfig, hide_close_btn, NULL);
