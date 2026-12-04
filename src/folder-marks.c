@@ -35,6 +35,7 @@
 #include "folder-marks.h"
 
 #include <glib/gstdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <string.h>
@@ -64,6 +65,67 @@ static const char* const mark_palette[] =
 
 /* FmPath* (own reference) -> GUINT_TO_POINTER(color) */
 static GHashTable* marks = NULL;
+
+/* ---- one spelling per place ----
+ *
+ * The same folder can be reached under different paths: through a symlink or
+ * bind mount, or as the real path that another program (a sandboxed browser's
+ * "open file location", for one) hands over. A mark must show up whichever way
+ * the folder was opened, so marks are kept under the path with the symlinks of
+ * the *parent folder* resolved. The item's own name is left alone: a marked
+ * symlink is the symlink, not its target. Only local paths are touched.
+ * Resolving costs a system call, so it is done once per folder and cached;
+ * lookups for the rows of a folder (done for every row on every draw) then only
+ * compare pointers when the folder has no alias. */
+static GHashTable* canon_cache = NULL; /* parent FmPath* -> its resolved FmPath*, both referenced */
+static FmPath *canon_last_parent = NULL, *canon_last = NULL; /* the last answer, referenced */
+
+/* the resolved parent folder; not a new reference, valid until the next call */
+static FmPath* canonical_parent(FmPath* parent)
+{
+    FmPath* cp;
+
+    if (canon_last_parent == parent)
+        return canon_last;
+    if (!canon_cache)
+        canon_cache = g_hash_table_new_full((GHashFunc)fm_path_hash, (GEqualFunc)fm_path_equal,
+                                            (GDestroyNotify)fm_path_unref, (GDestroyNotify)fm_path_unref);
+    cp = g_hash_table_lookup(canon_cache, parent);
+    if (!cp)
+    {
+        char* str = fm_path_to_str(parent);
+        char* real = realpath(str, NULL);
+
+        if (g_hash_table_size(canon_cache) > 256)
+            g_hash_table_remove_all(canon_cache); /* only a cache; refilled as needed */
+        cp = real ? fm_path_new_for_path(real) : fm_path_ref(parent); /* gone or not resolvable: as is */
+        g_hash_table_insert(canon_cache, fm_path_ref(parent), cp);
+        free(real);
+        g_free(str);
+    }
+    if (canon_last_parent)
+        fm_path_unref(canon_last_parent);
+    if (canon_last)
+        fm_path_unref(canon_last);
+    canon_last_parent = fm_path_ref(parent);
+    canon_last = fm_path_ref(cp);
+    return canon_last;
+}
+
+/* the path a mark is stored under; a new reference */
+static FmPath* canonical_key(FmPath* path)
+{
+    FmPath* parent = fm_path_get_parent(path);
+
+    if (parent && fm_path_is_native(path))
+    {
+        FmPath* cp = canonical_parent(parent);
+
+        if (cp != parent && !fm_path_equal(cp, parent))
+            return fm_path_new_child(cp, fm_path_get_basename(path));
+    }
+    return fm_path_ref(path);
+}
 
 /* "RRGGBB" or "#RRGGBB" -> 0x01RRGGBB, 0 if it is not a color */
 static guint parse_color(const char* hex)
@@ -132,8 +194,13 @@ static void marks_load(void)
             if (!color)
                 continue;
             path = fm_path_new_for_uri(g_strstrip(tab + 1));
-            if (path) /* the table owns the reference now */
-                g_hash_table_replace(marks, path, GUINT_TO_POINTER(color));
+            if (path)
+            {
+                FmPath* key = canonical_key(path);
+
+                fm_path_unref(path);
+                g_hash_table_replace(marks, key, GUINT_TO_POINTER(color)); /* the table owns the reference now */
+            }
         }
         g_strfreev(lines);
         g_free(contents);
@@ -175,25 +242,49 @@ gboolean fm_folder_marks_is_empty(void)
 
 guint fm_folder_marks_get(FmPath* path)
 {
+    FmPath* parent;
+
     marks_load();
     if (!path || g_hash_table_size(marks) == 0)
         return 0;
+    parent = fm_path_get_parent(path);
+    if (parent && fm_path_is_native(path))
+    {
+        FmPath* cp = canonical_parent(parent);
+
+        if (cp != parent && !fm_path_equal(cp, parent)) /* opened under an alias */
+        {
+            FmPath* key = fm_path_new_child(cp, fm_path_get_basename(path));
+            guint color = GPOINTER_TO_UINT(g_hash_table_lookup(marks, key));
+
+            fm_path_unref(key);
+            return color;
+        }
+    }
     return GPOINTER_TO_UINT(g_hash_table_lookup(marks, path));
 }
 
 /* returns whether anything changed */
 static gboolean marks_apply(FmPath* path, guint color)
 {
+    FmPath* key;
+    gboolean changed;
+
     if (!path)
         return FALSE;
+    key = canonical_key(path);
     if (color)
     {
-        if (GPOINTER_TO_UINT(g_hash_table_lookup(marks, path)) == (color | 0x01000000u))
-            return FALSE;
-        g_hash_table_replace(marks, fm_path_ref(path), GUINT_TO_POINTER(color | 0x01000000u));
-        return TRUE;
+        changed = GPOINTER_TO_UINT(g_hash_table_lookup(marks, key)) != (color | 0x01000000u);
+        if (changed)
+            g_hash_table_replace(marks, key, GUINT_TO_POINTER(color | 0x01000000u)); /* takes the reference */
+        else
+            fm_path_unref(key);
+        return changed;
     }
-    return g_hash_table_remove(marks, path);
+    changed = g_hash_table_remove(marks, key);
+    fm_path_unref(key);
+    return changed;
 }
 
 static void marks_changed(void)
