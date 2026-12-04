@@ -1098,10 +1098,60 @@ static void menubar_style_reload(void)
                           "  margin-bottom: 0px;"
                           "  min-height: 0px;"
                           "%s"
-                          "}", font, font);
+                          "}"
+                          /* the drop-down menus of the titles (tagged by menubar_tag_menu()) */
+                          ".fm-menubar-menu,"
+                          ".fm-menubar-menu menuitem,"
+                          ".fm-menubar-menu menuitem label {"
+                          "%s"
+                          "}", font, font, font);
     gtk_css_provider_load_from_data(menubar_provider, css, -1, NULL);
     g_free(css);
     g_free(font);
+}
+
+/* The drop-down menus are windows of their own and so not below the bar for
+ * CSS: give the menus of the titles (and their submenus) a class instead, so
+ * that the font reaches them but not the context menus. */
+static void menubar_tag_menu(GtkWidget *menu)
+{
+    GList *children, *l;
+
+    if (!GTK_IS_MENU_SHELL(menu))
+        return;
+    if (GTK_IS_MENU(menu))
+        gtk_style_context_add_class(gtk_widget_get_style_context(menu), "fm-menubar-menu");
+    children = gtk_container_get_children(GTK_CONTAINER(menu));
+    for (l = children; l; l = l->next)
+        if (GTK_IS_MENU_ITEM(l->data))
+        {
+            GtkWidget *sub = gtk_menu_item_get_submenu(GTK_MENU_ITEM(l->data));
+
+            if (sub)
+                menubar_tag_menu(sub);
+        }
+    g_list_free(children);
+}
+
+/* a title is about to open its menu: tag what was added since (bookmarks) */
+static void on_menubar_title_select(GtkMenuItem *item, gpointer data)
+{
+    GtkWidget *sub = gtk_menu_item_get_submenu(item);
+
+    if (sub)
+        menubar_tag_menu(sub);
+}
+
+static void menubar_tag_init(GtkWidget *menubar)
+{
+    GList *children, *l;
+
+    menubar_tag_menu(menubar);
+    children = gtk_container_get_children(GTK_CONTAINER(menubar));
+    for (l = children; l; l = l->next)
+        if (GTK_IS_MENU_ITEM(l->data))
+            g_signal_connect(l->data, "select", G_CALLBACK(on_menubar_title_select), NULL);
+    g_list_free(children);
 }
 
 static void menubar_style_init(GtkWidget *win)
@@ -1659,6 +1709,7 @@ static void fm_main_win_init(FmMainWin *win)
     gtk_box_pack_start( vbox, clip_wrap(menubar), FALSE, TRUE, 0 );
 #if GTK_CHECK_VERSION(3, 0, 0)
     menubar_style_init(GTK_WIDGET(win));
+    menubar_tag_init(menubar);
     g_signal_connect(app_config, "changed::menubar_style", G_CALLBACK(on_menubar_style_changed), win);
 #endif
     gtk_box_pack_start( vbox, clip_wrap(GTK_WIDGET(win->toolbar)), FALSE, TRUE, 0 );
