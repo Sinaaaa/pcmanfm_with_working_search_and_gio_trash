@@ -34,6 +34,8 @@
 #include <errno.h>
 #include <glib/gstdio.h>
 
+#include <gtk/gtk.h>
+
 #include "pcmanfm.h"
 
 #include "app-config.h"
@@ -942,6 +944,108 @@ static GtkWidget *clip_wrap(GtkWidget *w)
     return sw;
 }
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+static void apply_compact_statusbar_recursive(GtkWidget *widget, gpointer data)
+{
+    GtkCssProvider *provider = GTK_CSS_PROVIDER(data);
+
+    gtk_widget_set_vexpand(widget, FALSE);
+    gtk_widget_set_valign(widget, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_top(widget, 0);
+    gtk_widget_set_margin_bottom(widget, 0);
+    gtk_widget_set_size_request(widget, -1, 1);
+
+    gtk_style_context_add_provider(
+        gtk_widget_get_style_context(widget),
+        GTK_STYLE_PROVIDER(provider),
+        GTK_STYLE_PROVIDER_PRIORITY_USER);
+
+    if (GTK_IS_CONTAINER(widget))
+    {
+        gtk_container_foreach(GTK_CONTAINER(widget),
+                              apply_compact_statusbar_recursive,
+                              provider);
+    }
+}
+
+static void shrink_statusbar_now(FmMainWin *win)
+{
+    GdkScreen *screen;
+    GtkCssProvider *provider;
+    const char *css =
+        "* {"
+        "  padding-top: 0px;"
+        "  padding-bottom: 0px;"
+        "  margin-top: 0px;"
+        "  margin-bottom: 0px;"
+        "  border-top-width: 0px;"
+        "  border-bottom-width: 0px;"
+        "  min-height: 1px;"
+        "  font-size: 8pt;"
+        "}";
+    const char *screen_css =
+        ".compact-statusbar,"
+        ".compact-statusbar *,"
+        "statusbar,"
+        "statusbar * {"
+        "  padding: 0px;"
+        "  margin: 0px;"
+        "  border-spacing: 0px;"
+        "  border-width: 0px;"
+        "  min-height: 0px;"
+        "  min-width: 0px;"
+        "  font-size: 8pt;"
+        "}";
+    GtkWidget *parent;
+
+    if (!win || !win->statusbar)
+        return;
+
+    screen = gtk_widget_get_screen(GTK_WIDGET(win));
+    if (screen && !g_object_get_data(G_OBJECT(screen), "fm-compact-statusbar-screen-css"))
+    {
+        GtkCssProvider *screen_provider = gtk_css_provider_new();
+
+        gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->statusbar)),
+                                    "compact-statusbar");
+        if (win->vol_status)
+        {
+            gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->vol_status)),
+                                        "compact-statusbar");
+        }
+        gtk_css_provider_load_from_data(screen_provider, screen_css, -1, NULL);
+        gtk_style_context_add_provider_for_screen(
+            screen,
+            GTK_STYLE_PROVIDER(screen_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER);
+        g_object_set_data_full(G_OBJECT(screen),
+                               "fm-compact-statusbar-screen-css",
+                               screen_provider,
+                               g_object_unref);
+    }
+
+    provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(provider, css, -1, NULL);
+    apply_compact_statusbar_recursive(GTK_WIDGET(win->statusbar), provider);
+
+    parent = gtk_widget_get_parent(GTK_WIDGET(win->statusbar));
+    if (parent)
+    {
+        gtk_widget_set_vexpand(parent, FALSE);
+        gtk_widget_set_valign(parent, GTK_ALIGN_CENTER);
+        gtk_widget_set_margin_top(parent, 0);
+        gtk_widget_set_margin_bottom(parent, 0);
+        gtk_widget_set_size_request(parent, -1, 1);
+        gtk_style_context_add_provider(
+            gtk_widget_get_style_context(parent),
+            GTK_STYLE_PROVIDER(provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER);
+    }
+
+    g_object_unref(provider);
+}
+#endif
+
 static void fm_main_win_init(FmMainWin *win)
 {
     GtkBox *vbox;
@@ -1296,6 +1400,11 @@ static void fm_main_win_init(FmMainWin *win)
 
     /* status bar */
     win->statusbar = (GtkStatusbar*)gtk_statusbar_new();
+    
+    #if GTK_CHECK_VERSION(3, 0, 0)
+        shrink_statusbar_now(win);
+    #endif
+  
     /* status bar column showing volume free space */
     gtk_widget_style_get(GTK_WIDGET(win->statusbar), "shadow-type", &shadow_type, NULL);
     win->vol_status = (GtkFrame*)gtk_frame_new(NULL);
