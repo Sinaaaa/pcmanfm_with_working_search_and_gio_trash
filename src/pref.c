@@ -839,6 +839,7 @@ static void on_side_width_set(GtkSpinButton* spin, gpointer unused)
 extern gboolean fm_startup_veil; /* app-config.c */
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
+extern char* fm_menubar_font;
 extern gint fm_statusbar_height;
 
 static GtkWidget* find_vbox(GtkWidget* w)
@@ -947,6 +948,43 @@ static void on_status_height_set(GtkSpinButton* spin, gpointer unused)
     fm_config_emit_changed(fm_config, "statusbar_style");
 }
 
+/* menu titles: the theme's font as long as none is chosen */
+static char* menu_font_default_name(void)
+{
+    char* def = NULL;
+
+    g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+    return def;
+}
+
+static void on_menu_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
+{
+    char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
+
+    g_free(fm_menubar_font);
+    fm_menubar_font = (font && *font) ? g_strdup(font) : NULL;
+    g_free(font);
+    gtk_widget_set_sensitive(reset_btn, fm_menubar_font != NULL);
+    fm_config_emit_changed(fm_config, "menubar_style");
+}
+
+static void on_menu_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
+{
+    char* def = menu_font_default_name();
+
+    g_free(fm_menubar_font);
+    fm_menubar_font = NULL;
+    if (def)
+    {
+        g_signal_handlers_block_by_func(btn, on_menu_font_set, reset_btn);
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_signal_handlers_unblock_by_func(btn, on_menu_font_set, reset_btn);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "menubar_style");
+}
+
 /* applies to the next click on a button (and to new windows) */
 static void on_zoom_size_set(GtkSpinButton* spin, gpointer idx)
 {
@@ -972,6 +1010,33 @@ static void init_status_and_zoom_rows(GtkBuilder* builder)
         g_warning("pref: no place found for the status bar and icon size options");
         return;
     }
+
+    /* font of the menu titles */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("_Menu bar font:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_font_button_new();
+    gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the menu bar"));
+    gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use the system font"));
+    if (fm_menubar_font && fm_menubar_font[0])
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), fm_menubar_font);
+    else if ((def = menu_font_default_name()))
+    {
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(reset, fm_menubar_font && fm_menubar_font[0]);
+    g_signal_connect(btn, "font-set", G_CALLBACK(on_menu_font_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_menu_font_reset), btn);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
 
     /* status bar font */
     row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);

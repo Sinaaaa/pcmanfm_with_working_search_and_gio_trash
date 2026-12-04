@@ -53,6 +53,7 @@
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern gint fm_statusbar_height;
+extern char* fm_menubar_font;
 
 #if GTK_CHECK_VERSION(3, 0, 0)
 static void fm_main_win_destroy(GtkWidget *object);
@@ -982,14 +983,13 @@ static GtkCssProvider *statusbar_screen_provider = NULL;
 
 /* font-family / -size / -weight / -style from fm_statusbar_font; the size is 9pt
  * as long as no font is set */
-static char *statusbar_font_css(void)
+static char *font_to_css(const char *font, double size)
 {
-    PangoFontDescription *desc = (fm_statusbar_font && fm_statusbar_font[0])
-                                 ? pango_font_description_from_string(fm_statusbar_font) : NULL;
+    PangoFontDescription *desc = (font && font[0])
+                                 ? pango_font_description_from_string(font) : NULL;
     GString *css = g_string_new(NULL);
     char num[G_ASCII_DTOSTR_BUF_SIZE];
-    double size = 9.0;
-    gboolean absolute = FALSE;
+    gboolean absolute = FALSE; /* size: the size to use if the font has none; 0 = leave it alone */
 
     if (desc)
     {
@@ -1021,8 +1021,11 @@ static char *statusbar_font_css(void)
         }
         pango_font_description_free(desc);
     }
-    g_ascii_dtostr(num, sizeof(num), size);
-    g_string_append_printf(css, "  font-size: %s%s;", num, absolute ? "px" : "pt");
+    if (size > 0)
+    {
+        g_ascii_dtostr(num, sizeof(num), size);
+        g_string_append_printf(css, "  font-size: %s%s;", num, absolute ? "px" : "pt");
+    }
     return g_string_free(css, FALSE);
 }
 
@@ -1032,7 +1035,7 @@ static void statusbar_style_reload(void)
 
     if (!statusbar_screen_provider)
         return;
-    font = statusbar_font_css();
+    font = font_to_css(fm_statusbar_font, 9.0);
     css = g_strdup_printf(".compact-statusbar,"
                           ".compact-statusbar *,"
                           "statusbar,"
@@ -1056,6 +1059,68 @@ static void statusbar_apply_height(FmMainWin *win)
     if (win && win->statusbar)
         gtk_widget_set_size_request(GTK_WIDGET(win->statusbar), -1,
                                     fm_statusbar_height > 0 ? fm_statusbar_height : 1);
+}
+
+/* ---- menu bar: font of the titles and as little space around them as possible ----
+ *
+ * Only the titles of the bar are matched; the popup menus are windows of their
+ * own and are not touched. The bar gets 2px above and below the text. */
+static GtkCssProvider *menubar_provider = NULL;
+
+static void menubar_style_reload(void)
+{
+    char *font, *css;
+
+    if (!menubar_provider)
+        return;
+    font = font_to_css(fm_menubar_font, 0); /* no font set: the theme's */
+    css = g_strdup_printf("menubar {"
+                          "  padding-top: 0px;"
+                          "  padding-bottom: 0px;"
+                          "  min-height: 0px;"
+                          "}"
+                          "menubar > menuitem {"
+                          "  padding-top: 2px;"
+                          "  padding-bottom: 2px;"
+                          "  margin-top: 0px;"
+                          "  margin-bottom: 0px;"
+                          "  border-top-width: 0px;"
+                          "  border-bottom-width: 0px;"
+                          "  min-height: 0px;"
+                          "%s"
+                          "}"
+                          "menubar > menuitem > label {"
+                          "  padding-top: 0px;"
+                          "  padding-bottom: 0px;"
+                          "  margin-top: 0px;"
+                          "  margin-bottom: 0px;"
+                          "  min-height: 0px;"
+                          "%s"
+                          "}", font, font);
+    gtk_css_provider_load_from_data(menubar_provider, css, -1, NULL);
+    g_free(css);
+    g_free(font);
+}
+
+static void menubar_style_init(GtkWidget *win)
+{
+    GdkScreen *screen = gtk_widget_get_screen(win);
+
+    if (!menubar_provider && screen)
+    {
+        menubar_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(
+            screen,
+            GTK_STYLE_PROVIDER(menubar_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER);
+    }
+    menubar_style_reload();
+}
+
+/* "changed::menubar_style" (Preferences > Display) */
+static void on_menubar_style_changed(FmAppConfig *cfg, FmMainWin *win)
+{
+    menubar_style_reload();
 }
 
 /* "changed::statusbar_style" (Preferences > Display) */
@@ -1393,6 +1458,10 @@ static void fm_main_win_init(FmMainWin *win)
         atk_object_set_name(atk_obj, _("History"));
 
     gtk_box_pack_start( vbox, clip_wrap(menubar), FALSE, TRUE, 0 );
+#if GTK_CHECK_VERSION(3, 0, 0)
+    menubar_style_init(GTK_WIDGET(win));
+    g_signal_connect(app_config, "changed::menubar_style", G_CALLBACK(on_menubar_style_changed), win);
+#endif
     gtk_box_pack_start( vbox, clip_wrap(GTK_WIDGET(win->toolbar)), FALSE, TRUE, 0 );
 
     /* load bookmarks menu */
@@ -1552,6 +1621,7 @@ static void fm_main_win_destroy(GtkObject *object)
         g_signal_handlers_disconnect_by_func(app_config, on_statusbar_changed, win);
 #if GTK_CHECK_VERSION(3, 0, 0)
         g_signal_handlers_disconnect_by_func(app_config, on_statusbar_style_changed, win);
+        g_signal_handlers_disconnect_by_func(app_config, on_menubar_style_changed, win);
 #endif
         g_signal_handlers_disconnect_by_func(app_config, on_always_show_tabs_changed, win);
 

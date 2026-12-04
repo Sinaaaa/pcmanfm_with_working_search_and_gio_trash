@@ -36,6 +36,7 @@ gboolean fm_startup_veil = FALSE;
 gint fm_zoom_sizes[4] = { 24, 64, 128, 192 };
 char* fm_statusbar_font = NULL;
 gint fm_statusbar_height = 0;
+char* fm_menubar_font = NULL; /* font of the menu titles (File, Edit, ...); NULL = the theme's */
 
 #include <libfm/fm-gtk.h>
 #include <stdio.h>
@@ -530,6 +531,8 @@ static void fm_app_config_init(FmAppConfig *cfg)
     g_free(fm_statusbar_font);
     fm_statusbar_font = NULL;
     fm_statusbar_height = 0;
+    g_free(fm_menubar_font);
+    fm_menubar_font = NULL;
     cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
@@ -738,6 +741,14 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
         }
         fm_key_file_get_int(kf, "ui", "statusbar_height", &fm_statusbar_height);
         fm_statusbar_height = CLAMP(fm_statusbar_height, 0, 100);
+        sf = g_key_file_get_string(kf, "ui", "menubar_font", NULL);
+        if (sf)
+        {
+            g_free(fm_menubar_font);
+            fm_menubar_font = sf[0] ? sf : NULL;
+            if (!sf[0])
+                g_free(sf);
+        }
         sf = g_key_file_get_string(kf, "ui", "statusbar_font", NULL);
         if (sf)
         {
@@ -1251,6 +1262,8 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);
         if (fm_statusbar_font && fm_statusbar_font[0])
             g_string_append_printf(buf, "statusbar_font=%s\n", fm_statusbar_font);
+        if (fm_menubar_font && fm_menubar_font[0])
+            g_string_append_printf(buf, "menubar_font=%s\n", fm_menubar_font);
         g_string_append_printf(buf, "media_in_new_tab=%d\n", cfg->media_in_new_tab);
         g_string_append_printf(buf, "desktop_folder_new_win=%d\n", cfg->desktop_folder_new_win);
         g_string_append_printf(buf, "change_tab_on_drop=%d\n", cfg->change_tab_on_drop);
