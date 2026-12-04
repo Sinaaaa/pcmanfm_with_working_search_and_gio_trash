@@ -71,12 +71,17 @@ static GHashTable* marks = NULL;
  * The same folder can be reached under different paths: through a symlink or
  * bind mount, or as the real path that another program (a sandboxed browser's
  * "open file location", for one) hands over. A mark must show up whichever way
- * the folder was opened, so marks are kept under the path with the symlinks of
- * the *parent folder* resolved. The item's own name is left alone: a marked
- * symlink is the symlink, not its target. Only local paths are touched.
- * Resolving costs a system call, so it is done once per folder and cached;
- * lookups for the rows of a folder (done for every row on every draw) then only
- * compare pointers when the folder has no alias. */
+ * the folder was opened, so marks are kept under the real path:
+ *  - the symlinks of the parent folder are resolved (realpath of the parent,
+ *    cached per folder), and
+ *  - if the item itself is a symlink it is replaced by its target, so that
+ *    ~/Downloads (a link) and /mnt/disk/Downloads (the folder it points to)
+ *    are one and the same. This also means that a symlink to a file shares its
+ *    mark with the file.
+ * Only local paths are touched. Resolving costs system calls, so every answer
+ * is cached per path (a few ten thousand entries at most, then it starts over);
+ * the cache is dropped whenever marks change. When there are no marks at all,
+ * the lookups for the rows of a view do not get here. */
 static GHashTable* canon_cache = NULL; /* parent FmPath* -> its resolved FmPath*, both referenced */
 static FmPath *canon_last_parent = NULL, *canon_last = NULL; /* the last answer, referenced */
 
@@ -112,19 +117,64 @@ static FmPath* canonical_parent(FmPath* parent)
     return canon_last;
 }
 
-/* the path a mark is stored under; a new reference */
-static FmPath* canonical_key(FmPath* path)
+static GHashTable* item_cache = NULL; /* FmPath* -> its real FmPath*, both referenced */
+
+/* work out the real path of an item; a new reference */
+static FmPath* resolve_item(FmPath* path)
 {
     FmPath* parent = fm_path_get_parent(path);
+    char* str;
+    GStatBuf st;
+    FmPath* res = NULL;
 
-    if (parent && fm_path_is_native(path))
+    if (!parent || !fm_path_is_native(path))
+        return fm_path_ref(path);
+    str = fm_path_to_str(path);
+    if (g_lstat(str, &st) == 0 && S_ISLNK(st.st_mode))
+    {
+        char* real = realpath(str, NULL); /* the target; NULL if the link is broken */
+
+        if (real)
+            res = fm_path_new_for_path(real);
+        free(real);
+    }
+    g_free(str);
+    if (!res)
     {
         FmPath* cp = canonical_parent(parent);
 
         if (cp != parent && !fm_path_equal(cp, parent))
-            return fm_path_new_child(cp, fm_path_get_basename(path));
+            res = fm_path_new_child(cp, fm_path_get_basename(path));
+        else
+            res = fm_path_ref(path);
     }
-    return fm_path_ref(path);
+    return res;
+}
+
+/* the path a mark for @path is stored and looked up under. Not a new
+ * reference: it is owned by the cache and valid until the next call. */
+static FmPath* item_canonical(FmPath* path)
+{
+    FmPath* res;
+
+    if (!item_cache)
+        item_cache = g_hash_table_new_full((GHashFunc)fm_path_hash, (GEqualFunc)fm_path_equal,
+                                           (GDestroyNotify)fm_path_unref, (GDestroyNotify)fm_path_unref);
+    res = g_hash_table_lookup(item_cache, path);
+    if (!res)
+    {
+        if (g_hash_table_size(item_cache) > 50000)
+            g_hash_table_remove_all(item_cache); /* only a cache; refilled as needed */
+        res = resolve_item(path);
+        g_hash_table_insert(item_cache, fm_path_ref(path), res);
+    }
+    return res;
+}
+
+/* the path a mark is stored under; a new reference */
+static FmPath* canonical_key(FmPath* path)
+{
+    return fm_path_ref(item_canonical(path));
 }
 
 /* "RRGGBB" or "#RRGGBB" -> 0x01RRGGBB, 0 if it is not a color */
@@ -242,26 +292,10 @@ gboolean fm_folder_marks_is_empty(void)
 
 guint fm_folder_marks_get(FmPath* path)
 {
-    FmPath* parent;
-
     marks_load();
     if (!path || g_hash_table_size(marks) == 0)
         return 0;
-    parent = fm_path_get_parent(path);
-    if (parent && fm_path_is_native(path))
-    {
-        FmPath* cp = canonical_parent(parent);
-
-        if (cp != parent && !fm_path_equal(cp, parent)) /* opened under an alias */
-        {
-            FmPath* key = fm_path_new_child(cp, fm_path_get_basename(path));
-            guint color = GPOINTER_TO_UINT(g_hash_table_lookup(marks, key));
-
-            fm_path_unref(key);
-            return color;
-        }
-    }
-    return GPOINTER_TO_UINT(g_hash_table_lookup(marks, path));
+    return GPOINTER_TO_UINT(g_hash_table_lookup(marks, item_canonical(path)));
 }
 
 /* returns whether anything changed */
@@ -289,6 +323,8 @@ static gboolean marks_apply(FmPath* path, guint color)
 
 static void marks_changed(void)
 {
+    if (item_cache)
+        g_hash_table_remove_all(item_cache); /* the file system may have changed meanwhile */
     marks_save();
     /* every tab page listens to this and redraws its labels */
     fm_config_emit_changed(fm_config, "folder_marks");
@@ -349,6 +385,8 @@ int fm_folder_marks_scrub(int* n_checked)
     int checked = 0, removed = 0;
 
     marks_load();
+    if (item_cache)
+        g_hash_table_remove_all(item_cache);
     g_hash_table_iter_init(&it, marks);
     while (g_hash_table_iter_next(&it, &key, NULL))
     {
