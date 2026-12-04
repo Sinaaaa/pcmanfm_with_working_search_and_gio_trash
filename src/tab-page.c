@@ -102,6 +102,8 @@ static void name_trunc_update(FmTabPage* page); /* shortened names at zoom level
 static void view_labels_update(FmTabPage* page); /* font + shortened names of the file view labels */
 static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page);
+static void side_pane_labels_update(FmTabPage* page);
+static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page);
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
@@ -1332,6 +1334,7 @@ void fm_tab_page_destroy(GtkObject *object)
         g_source_remove(page->update_scroll_id);
         page->update_scroll_id = 0;
     }
+    g_signal_handlers_disconnect_by_func(page->side_pane, on_side_pane_mode_labels, page);
 #if FM_CHECK_VERSION(1, 2, 0)
     fm_side_pane_set_popup_updater(page->side_pane, NULL, NULL);
 #endif
@@ -2468,17 +2471,125 @@ static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page)
         name_trunc_refresh_rows(inner);
 }
 
+/* ---- folder marks in the side pane ----
+ *
+ * The places view and the directory tree get the same treatment as the file
+ * view: a data function on their text renderer records the mark of the row's
+ * folder, and label_cell_render() (above) paints it. In the places view that
+ * covers the entries that are folders (standard places and bookmarks), in the
+ * directory tree every folder. The row of the current folder is selected, so
+ * it shows the selection colors (see LABEL_MARK_ON_SELECTED).
+ * The tree view is replaced when the side pane mode changes, which is why this
+ * runs on "mode-changed" and, as a safety net, whenever the file view labels
+ * are updated; each renderer is only hooked once. */
+#define SIDE_LABEL_HOOKED "fm-side-label-hooked"
+
+static void side_label_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
+                                 GtkTreeModel* model, GtkTreeIter* it, gpointer data)
+{
+    FmPath* path = NULL;
+    guint rgb = 0;
+
+    if (FM_IS_PLACES_MODEL(model))
+    {
+        FmPlacesItem* item = NULL;
+
+        gtk_tree_model_get(model, it, FM_PLACES_MODEL_COL_INFO, &item, -1);
+        if (item && fm_places_item_get_type(item) != FM_PLACES_ITEM_NONE) /* not a separator */
+            path = fm_places_item_get_path(item);
+    }
+    else if (FM_IS_DIR_TREE_MODEL(model))
+        path = fm_dir_tree_row_get_file_path(FM_DIR_TREE_MODEL(model), it);
+    if (path && !fm_folder_marks_is_empty())
+        rgb = fm_folder_marks_get(path);
+    if (rgb)
+        g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, GUINT_TO_POINTER(rgb));
+    else if (g_object_get_data(G_OBJECT(cell), LABEL_MARK_RGB))
+        g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, NULL);
+}
+
+/* the places or directory tree view inside the side pane (it is a child
+ * somewhere below the pane's title and scrolled window) */
+static void side_find_view(GtkWidget* w, gpointer data)
+{
+    GtkWidget** found = data;
+
+    if (*found)
+        return;
+    if (GTK_IS_TREE_VIEW(w))
+    {
+        GtkTreeModel* model = gtk_tree_view_get_model(GTK_TREE_VIEW(w));
+
+        if (model && (FM_IS_PLACES_MODEL(model) || FM_IS_DIR_TREE_MODEL(model)))
+            *found = w;
+        return;
+    }
+    if (GTK_IS_CONTAINER(w))
+        gtk_container_forall(GTK_CONTAINER(w), side_find_view, data);
+}
+
+static GtkTreeView* side_pane_view(FmTabPage* page)
+{
+    GtkWidget* found = NULL;
+
+    if (page->side_pane)
+        side_find_view(GTK_WIDGET(page->side_pane), &found);
+    return found ? GTK_TREE_VIEW(found) : NULL;
+}
+
+static void side_pane_labels_update(FmTabPage* page)
+{
+    GtkTreeView* view = side_pane_view(page);
+    GList* cols, *l;
+    gboolean hooked = FALSE;
+
+    if (!view)
+        return;
+    cols = gtk_tree_view_get_columns(view);
+    for (l = cols; l; l = l->next)
+    {
+        GtkCellLayout* col = GTK_CELL_LAYOUT(l->data);
+        GList* cells = gtk_cell_layout_get_cells(col), *c;
+
+        for (c = cells; c; c = c->next)
+        {
+            GtkCellRenderer* r = c->data;
+
+            if (!GTK_IS_CELL_RENDERER_TEXT(r) || g_object_get_data(G_OBJECT(r), SIDE_LABEL_HOOKED))
+                continue;
+            g_object_set_data(G_OBJECT(r), SIDE_LABEL_HOOKED, GINT_TO_POINTER(1));
+            label_render_hook(r);
+            gtk_cell_layout_set_cell_data_func(col, r, side_label_data_func, NULL, NULL);
+            hooked = TRUE;
+        }
+        g_list_free(cells);
+    }
+    g_list_free(cols);
+    if (hooked)
+        gtk_widget_queue_draw(GTK_WIDGET(view));
+}
+
+static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page)
+{
+    side_pane_labels_update(page);
+}
+
 /* "changed::folder_marks" of app_config, connected per page: only the colors
- * change, so a redraw is enough (the data function runs on each draw) */
+ * change, so a redraw is enough (the data functions run on each draw) */
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page)
 {
     GtkWidget* inner = view_inner_widget(page);
+    GtkTreeView* side = side_pane_view(page);
 
     if (inner)
         gtk_widget_queue_draw(inner);
+    if (side)
+        gtk_widget_queue_draw(GTK_WIDGET(side));
 }
 #else /* GTK 2: not supported */
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page) { }
+static void side_pane_labels_update(FmTabPage* page) { }
+static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page) { }
 static void name_trunc_update(FmTabPage* page) { }
 static void name_trunc_install_hooks(void) { }
 static void view_font_apply(FmTabPage* page) { }
@@ -2491,6 +2602,7 @@ static void view_labels_update(FmTabPage* page)
 {
     view_font_apply(page);
     name_trunc_update(page);
+    side_pane_labels_update(page); /* folder marks in the side pane; a no-op once hooked */
 }
 
 /* Rebuild the view: switch to another mode and back, so that the view (with
@@ -3088,6 +3200,8 @@ static void fm_tab_page_init(FmTabPage *page)
     g_signal_connect(app_config, "changed::folder_marks", G_CALLBACK(on_folder_marks_changed), page);
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
+    g_signal_connect(page->side_pane, "mode-changed", G_CALLBACK(on_side_pane_mode_labels), page);
+    side_pane_labels_update(page);
 #if FM_CHECK_VERSION(1, 2, 0)
     fm_side_pane_set_popup_updater(page->side_pane, _update_sidepane_popup, page);
     if (app_config->home_path && app_config->home_path[0])
