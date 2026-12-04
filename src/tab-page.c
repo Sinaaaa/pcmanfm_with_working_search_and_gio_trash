@@ -1960,6 +1960,9 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
 #define NAME_TRUNC_MAX_SIZE 44 /* icon sizes below it are level S, see zoom_level_for_size() */
 #define NAME_TRUNC_STATE    "fm-name-trunc"
 #define NAME_TRUNC_HOOKED   "fm-name-trunc-hooked"
+/* 0: a selected row keeps the theme's selection colors (a mark is not visible
+ * until the row is deselected); 1: the mark color is drawn on selected rows too */
+#define LABEL_MARK_ON_SELECTED 0
 #define LABEL_MARK_RGB      "fm-label-mark-rgb"     /* on a renderer: 0x01RRGGBB while the row being drawn is marked */
 
 /* the extension starts at the last '.'; folders and ".dotfiles" have none */
@@ -2077,7 +2080,7 @@ static void name_trunc_install_hooks(void)
  * label is drawn as usual into a temporary group, and the group is then painted
  * in the mark color with its own alpha as the mask. That does not depend on how
  * the renderer builds its text. Selected rows are drawn unchanged, so they keep
- * the theme's selection colors. The wrapper is a plain pass-through for every
+ * the theme's selection colors (LABEL_MARK_ON_SELECTED). The wrapper is a plain pass-through for every
  * renderer that has no LABEL_MARK_RGB set (all the other text in the program).
  * Only the exact class of the label renderers is patched, and only once. */
 typedef void (*LabelRenderFunc)(GtkCellRenderer*, cairo_t*, GtkWidget*,
@@ -2093,7 +2096,7 @@ static void label_cell_render(GtkCellRenderer* cell, cairo_t* cr, GtkWidget* wid
 
     if (!orig)
         return;
-    if (!rgb || (flags & GTK_CELL_RENDERER_SELECTED))
+    if (!rgb || ((flags & GTK_CELL_RENDERER_SELECTED) && !LABEL_MARK_ON_SELECTED))
     {
         orig(cell, cr, widget, background_area, cell_area, flags);
         return;
@@ -2148,7 +2151,7 @@ static void name_trunc_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
     /* folder mark: only remembered on the renderer here; it is painted by
        label_cell_render() below. The data function runs right before each row
        is drawn, so the value always belongs to the row about to be rendered. */
-    if (fm_file_info_is_dir(fi) && !fm_folder_marks_is_empty())
+    if (!fm_folder_marks_is_empty())
         rgb = fm_folder_marks_get(fm_file_info_get_path(fi));
     if (rgb)
         g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, GUINT_TO_POINTER(rgb));
@@ -2654,6 +2657,18 @@ static gboolean update_scroll(gpointer data)
         fm_folder_view_scroll_to_path(page->folder_view, page->want_focus, TRUE);
         fm_path_unref(page->want_focus);
         page->want_focus = NULL;
+    }
+    /* View > Marking of the selected file > Show marks.conf: main-win.c leaves
+       the file to select on the page, it is selected once its folder is shown */
+    {
+        FmPath* sel = g_object_steal_data(G_OBJECT(page), "fm-select-after-load");
+
+        if (sel)
+        {
+            fm_folder_view_select_file_path(page->folder_view, sel);
+            fm_folder_view_scroll_to_path(page->folder_view, sel, TRUE);
+            fm_path_unref(sel);
+        }
     }
 #endif
     page->update_scroll_id = 0;

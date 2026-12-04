@@ -1,5 +1,5 @@
 /*
- *      folder-marks.h: colored marks for folders (View > Folder Mark of Current Folder)
+ *      folder-marks.h: colored marks for folders (View > Marking of the selected file)
  *
  *      This program is free software; you can redistribute it and/or modify
  *      it under the terms of the GNU General Public License as published by
@@ -32,12 +32,20 @@ G_BEGIN_DECLS
 int fm_folder_marks_n_colors(void);
 guint fm_folder_marks_color(int idx);   /* palette entry idx, 0 if out of range */
 
-/* Marks are loaded from <profile dir>/folder-marks.conf on first use and
+/* Marks are loaded from <profile dir>/marks.conf on first use and
  * saved there on every change. Changing a mark emits "changed::folder_marks"
  * on the FmConfig so that every file view redraws its labels. */
 gboolean fm_folder_marks_is_empty(void);
 guint fm_folder_marks_get(FmPath* path);                /* 0 if the folder is not marked */
 void fm_folder_marks_set(FmPath* path, guint color);    /* color 0 removes the mark */
+/* the same for every file and folder in @files; saves and notifies once */
+void fm_folder_marks_set_files(FmFileInfoList* files, guint color);
+
+/* marks.conf itself (new reference), created if it does not exist yet */
+FmPath* fm_folder_marks_get_file_path(void);
+
+/* remove the marks of files and folders that no longer exist; returns how many */
+int fm_folder_marks_scrub(int* n_checked);
 
 G_END_DECLS
 

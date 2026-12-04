@@ -108,6 +108,8 @@ static void on_sort_ignore_case(GtkToggleAction* act, FmMainWin* win);
 static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win);
 static void on_folder_mark_set(GtkMenuItem* item, FmMainWin* win);
 static void on_folder_mark_clear(GtkAction* act, FmMainWin* win);
+static void on_show_marks_file(GtkMenuItem* item, FmMainWin* win);
+static void on_scrub_marks_file(GtkMenuItem* item, FmMainWin* win);
 static void on_show_side_pane(GtkToggleAction* act, FmMainWin* win);
 static void on_dual_pane(GtkToggleAction* act, FmMainWin* win);
 static void on_show_toolbar(GtkToggleAction *action, FmMainWin *win);
@@ -327,10 +329,12 @@ static void update_view_menu(FmMainWin* win)
     win->in_update = FALSE;
 }
 
-/* View > Folder Mark of Current Folder: each color is a wide strip. The strip
- * of the color the current folder has now shows a check mark, "Clear" is only
- * usable if the folder is marked. The state is read each time the View menu is
- * opened, so it is right for every window and tab without any bookkeeping. */
+/* View > Marking of the selected file: each color is a wide strip, applied to
+ * the selected files and folders. The strip of the color the selected items
+ * have shows a check mark if they all share one, the strips need at least one
+ * selected item and "Clear" a marked one. The
+ * state is read each time the View menu is opened, so it is right for every
+ * window and tab without any bookkeeping. */
 #if GTK_CHECK_VERSION(3, 0, 0)
 static gboolean on_mark_strip_draw(GtkWidget* strip, cairo_t* cr, gpointer user_data)
 {
@@ -369,14 +373,40 @@ static gboolean on_mark_strip_draw(GtkWidget* strip, cairo_t* cr, gpointer user_
 
 static void update_folder_marks_menu(FmMainWin* win)
 {
-    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
-    guint cur = cwd ? fm_folder_marks_get(cwd) : 0;
+    /* what the selection looks like: how many items, are any marked, and if
+       they all have the same mark which one (that strip gets the check mark) */
+    FmFileInfoList* files = win->folder_view ? fm_folder_view_dup_selected_files(win->folder_view) : NULL;
+    gboolean any_marked = FALSE, mixed = FALSE;
+    guint common = 0;
+    int n_sel = 0;
     GtkAction* act;
     GtkWidget* item;
 
+    if (files)
+    {
+        GList* l;
+
+        for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
+        {
+            FmFileInfo* fi = FM_FILE_INFO(l->data);
+            guint color;
+
+            color = fm_folder_marks_get(fm_file_info_get_path(fi));
+            if (n_sel++ == 0)
+                common = color;
+            else if (color != common)
+                mixed = TRUE;
+            if (color)
+                any_marked = TRUE;
+        }
+        fm_file_info_list_unref(files);
+    }
+    if (mixed)
+        common = 0;
+
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/FolderMarks/MarkClear");
     if (act)
-        gtk_action_set_sensitive(act, cur != 0);
+        gtk_action_set_sensitive(act, any_marked);
     item = gtk_ui_manager_get_widget(win->ui, "/menubar/ViewMenu/FolderMarks");
     item = item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(item)) : NULL;
     if (item)
@@ -391,9 +421,9 @@ static void update_folder_marks_menu(FmMainWin* win)
 
             if (!color) /* "Clear" and the separator */
                 continue;
-            gtk_widget_set_sensitive(kid, cwd != NULL);
+            gtk_widget_set_sensitive(kid, n_sel > 0);
             strip = gtk_bin_get_child(GTK_BIN(kid));
-            g_object_set_data(G_OBJECT(strip), "fm-mark-checked", (color == cur) ? GINT_TO_POINTER(1) : NULL);
+            g_object_set_data(G_OBJECT(strip), "fm-mark-checked", (common && color == common) ? GINT_TO_POINTER(1) : NULL);
             gtk_widget_queue_draw(strip);
         }
         g_list_free(kids);
@@ -1111,6 +1141,21 @@ static void fm_main_win_init(FmMainWin *win)
             gtk_container_add(GTK_CONTAINER(item), strip);
             gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
             gtk_widget_show_all(item);
+        }
+        if (marks_menu)
+        {
+            GtkWidget* item = gtk_separator_menu_item_new();
+
+            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+            gtk_widget_show(item);
+            item = gtk_menu_item_new_with_label(_("Show marks.conf"));
+            g_signal_connect(item, "activate", G_CALLBACK(on_show_marks_file), win);
+            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+            gtk_widget_show(item);
+            item = gtk_menu_item_new_with_label(_("Scrub marks.conf"));
+            g_signal_connect(item, "activate", G_CALLBACK(on_scrub_marks_file), win);
+            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+            gtk_widget_show(item);
         }
     }
 #endif
@@ -2152,21 +2197,59 @@ static void on_sort_ignore_case(GtkToggleAction* act, FmMainWin* win)
 }
 #endif
 
-/* View > Folder Mark of Current Folder > <strip>: mark the folder of the current tab */
+/* View > Marking of the selected file > <strip> / Clear: the selected items */
+static void mark_selected_items(FmMainWin* win, guint color)
+{
+    FmFileInfoList* files = win->folder_view ? fm_folder_view_dup_selected_files(win->folder_view) : NULL;
+
+    if (files)
+    {
+        fm_folder_marks_set_files(files, color);
+        fm_file_info_list_unref(files);
+    }
+}
+
 static void on_folder_mark_set(GtkMenuItem* item, FmMainWin* win)
 {
-    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
-
-    if (cwd)
-        fm_folder_marks_set(cwd, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(item), "fm-mark-color")));
+    mark_selected_items(win, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(item), "fm-mark-color")));
 }
 
 static void on_folder_mark_clear(GtkAction* act, FmMainWin* win)
 {
-    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
+    mark_selected_items(win, 0);
+}
 
-    if (cwd)
-        fm_folder_marks_set(cwd, 0);
+/* View > Marking of the selected file > Scrub marks.conf: drop the marks of
+ * files that are gone, then say what was done */
+static void on_scrub_marks_file(GtkMenuItem* item, FmMainWin* win)
+{
+    int checked = 0;
+    int removed = fm_folder_marks_scrub(&checked);
+    char* msg = g_strdup_printf(ngettext("Checked %d mark, removed %d that no longer exists.",
+                                         "Checked %d marks, removed %d that no longer exist.", checked),
+                                checked, removed);
+    GtkWidget* dlg = gtk_message_dialog_new(GTK_WINDOW(win), GTK_DIALOG_DESTROY_WITH_PARENT,
+                                            GTK_MESSAGE_INFO, GTK_BUTTONS_OK, "%s", msg);
+
+    gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    g_free(msg);
+}
+
+/* View > Marking of the selected file > Show marks.conf: show the folder of
+ * the file in the current tab, with marks.conf selected once it is loaded */
+static void on_show_marks_file(GtkMenuItem* item, FmMainWin* win)
+{
+    FmPath* file = fm_folder_marks_get_file_path();
+    FmPath* dir = fm_path_get_parent(file);
+
+    if (win->current_page && dir)
+    {
+        g_object_set_data_full(G_OBJECT(win->current_page), "fm-select-after-load",
+                               fm_path_ref(file), (GDestroyNotify)fm_path_unref);
+        fm_main_win_chdir(win, dir);
+    }
+    fm_path_unref(file);
 }
 
 static void on_save_per_folder(GtkToggleAction* act, FmMainWin* win)
