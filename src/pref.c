@@ -1255,6 +1255,60 @@ static void init_startup_veil_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
+/* Every page of the dialog gets a scrolled window of its own, so that the
+ * dialog does not have to be as tall as the longest page (the Display tab has
+ * grown a lot): it takes the height of its content up to 70% of the screen,
+ * and scrolls beyond that. */
+static void make_pages_scrollable(GtkNotebook* nb)
+{
+    int i, n = gtk_notebook_get_n_pages(nb);
+#if GTK_CHECK_VERSION(3, 22, 0)
+    GdkDisplay* display = gdk_display_get_default();
+    GdkMonitor* mon = display ? gdk_display_get_primary_monitor(display) : NULL;
+    GdkRectangle geo = { 0, 0, 0, 0 };
+
+    if (!mon && display)
+        mon = gdk_display_get_monitor(display, 0);
+    if (mon)
+        gdk_monitor_get_geometry(mon, &geo);
+#endif
+
+    for (i = 0; i < n; i++)
+    {
+        GtkWidget* page = gtk_notebook_get_nth_page(nb, i);
+        GtkWidget* label = gtk_notebook_get_tab_label(nb, page);
+        GtkWidget *sw, *child;
+
+        g_object_ref(page);
+        if (label)
+            g_object_ref(label);
+        gtk_notebook_remove_page(nb, i);
+
+        sw = gtk_scrolled_window_new(NULL, NULL);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+        gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(sw), GTK_SHADOW_NONE);
+#if GTK_CHECK_VERSION(3, 22, 0)
+        gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sw), TRUE);
+        gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(sw), TRUE);
+        if (geo.height > 0)
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(sw), geo.height * 7 / 10);
+        else
+            gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(sw), 300);
+#else
+        gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(sw), 300);
+#endif
+        gtk_container_add(GTK_CONTAINER(sw), page);
+        child = gtk_bin_get_child(GTK_BIN(sw));
+        if (GTK_IS_VIEWPORT(child))
+            gtk_viewport_set_shadow_type(GTK_VIEWPORT(child), GTK_SHADOW_NONE);
+        gtk_notebook_insert_page(nb, sw, label, i);
+        gtk_widget_show(sw);
+        g_object_unref(page);
+        if (label)
+            g_object_unref(label);
+    }
+}
+
 void fm_edit_preference( GtkWindow* parent, int page )
 {
     if(!pref_dlg)
@@ -1589,6 +1643,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
                              obj);
         }
 #endif
+        make_pages_scrollable(notebook); /* before the page signals are connected */
         g_signal_connect(tree_sel, "changed", G_CALLBACK(on_tab_label_list_sel_changed), notebook);
         g_signal_connect(notebook, "switch-page", G_CALLBACK(on_notebook_page_changed), tab_label_list);
         gtk_notebook_set_show_tabs(notebook, FALSE);
