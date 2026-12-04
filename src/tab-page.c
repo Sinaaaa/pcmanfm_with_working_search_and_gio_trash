@@ -1614,6 +1614,56 @@ static gboolean fm_tab_page_path_filter(FmFileInfo *file, gpointer user_data)
 }
 #endif
 
+/* ---- startup veil ----
+ *
+ * On a slow machine the very first folder view is shown, rebuilt (per-folder
+ * view mode / icon size are applied after it was created) and shown again,
+ * which is visible as icons > nothing > icons. The file view of the first tab
+ * of the process is therefore kept invisible (opacity 0, so it is still
+ * laid out and drawn, just not seen) until a moment after its folder has
+ * finished loading, or at the latest after VEIL_TIMEOUT_MS. GTK draws widget
+ * opacity itself: no compositor is needed. Later tabs are not veiled. */
+#if GTK_CHECK_VERSION(3, 8, 0)
+#define VEIL_KEY        "fm-startup-veil"
+#define VEIL_SETTLE_MS  120   /* after finish-loading: time for the rebuild to happen */
+#define VEIL_TIMEOUT_MS 2000  /* never keep the view hidden longer than this */
+
+static gboolean veil_lift_cb(gpointer data)
+{
+    FmTabPage* page = FM_TAB_PAGE(data);
+
+    if (g_object_get_data(G_OBJECT(page), VEIL_KEY))
+    {
+        g_object_set_data(G_OBJECT(page), VEIL_KEY, NULL);
+        if (page->views)
+            gtk_widget_set_opacity(GTK_WIDGET(page->views), 1.0);
+    }
+    g_object_unref(page); /* the reference taken when it was scheduled */
+    return FALSE;
+}
+
+static void veil_apply(FmTabPage* page)
+{
+    static gboolean used = FALSE;
+
+    if (used) /* only the first tab of the process */
+        return;
+    used = TRUE;
+    g_object_set_data(G_OBJECT(page), VEIL_KEY, GINT_TO_POINTER(1));
+    gtk_widget_set_opacity(GTK_WIDGET(page->views), 0.0);
+    g_timeout_add(VEIL_TIMEOUT_MS, veil_lift_cb, g_object_ref(page)); /* safety net */
+}
+
+static void veil_schedule_lift(FmTabPage* page)
+{
+    if (g_object_get_data(G_OBJECT(page), VEIL_KEY))
+        g_timeout_add(VEIL_SETTLE_MS, veil_lift_cb, g_object_ref(page));
+}
+#else
+static void veil_apply(FmTabPage* page) { }
+static void veil_schedule_lift(FmTabPage* page) { }
+#endif
+
 static void on_folder_start_loading(FmFolder* folder, FmTabPage* page)
 {
     FmFolderView* fv = page->folder_view;
@@ -2880,6 +2930,8 @@ static void on_folder_finish_loading(FmFolder* folder, FmTabPage* page)
 {
     FmFolderView* fv = page->folder_view;
 
+    veil_schedule_lift(page); /* no-op unless this is the first tab of the process */
+
     /* Note: most of the time, we delay the creation of the 
      * folder model and do it after the whole folder is loaded.
      * That is because adding rows into model is much faster when no handlers
@@ -3330,6 +3382,7 @@ static void fm_tab_page_init(FmTabPage *page)
     page->views = GTK_BOX(gtk_hbox_new(TRUE, 4));
     gtk_box_pack_start(page->views, view_pane_new(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
+    veil_apply(page);
     /* rebuild the view after a drag-and-drop ends; see schedule_drop_rebuild() */
     _attach_drag_end(GTK_WIDGET(page->views), page);    
     focus_chain = g_list_prepend(focus_chain, page->views);
