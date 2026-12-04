@@ -104,6 +104,7 @@ static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page);
 static void side_pane_labels_update(FmTabPage* page);
 static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page);
+static void on_side_font_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
@@ -1288,6 +1289,7 @@ void fm_tab_page_destroy(GtkObject *object)
             page->folder ? fm_path_get_basename(fm_folder_get_path(page->folder)) : "(none)");
     g_signal_handlers_disconnect_by_func(app_config, on_view_font_changed, page);
     g_signal_handlers_disconnect_by_func(app_config, on_folder_marks_changed, page);
+    g_signal_handlers_disconnect_by_func(app_config, on_side_font_changed, page);
     free_folder(page);
     if(page->nav_history)
     {
@@ -2483,6 +2485,53 @@ static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page)
  * runs on "mode-changed" and, as a safety net, whenever the file view labels
  * are updated; each renderer is only hooked once. */
 #define SIDE_LABEL_HOOKED "fm-side-label-hooked"
+#define SIDE_EJECT_HIDDEN "fm-side-eject-hidden"
+#define SIDE_FONT_ATTACHED "fm-side-font"
+
+/* the font of the side pane labels: one shared CSS provider on the tree view,
+ * like the file view font above, built from app_config->side_pane_font */
+static GtkCssProvider* side_font_provider = NULL;
+static char* side_font_loaded = NULL; /* the font the provider was built from */
+
+static void side_font_reload(void)
+{
+    const char* font = (app_config->side_pane_font && app_config->side_pane_font[0]) ? app_config->side_pane_font : NULL;
+    char* css;
+
+    if (side_font_provider && g_strcmp0(side_font_loaded, font) == 0)
+        return;
+    if (!side_font_provider)
+        side_font_provider = gtk_css_provider_new();
+    css = view_font_to_css(font);
+    gtk_css_provider_load_from_data(side_font_provider, css, -1, NULL);
+    g_free(css);
+    g_free(side_font_loaded);
+    side_font_loaded = g_strdup(font);
+}
+
+/* The places view shows an eject button on the row of every mounted drive. It
+ * is a pixbuf renderer without any attribute mapping (libfm fills it with a
+ * data function of its own), unlike the icon renderer. It is kept invisible:
+ * its data function is replaced by one that only says "not visible", so no
+ * space is reserved for it and clicking there does nothing. Mounting and
+ * unmounting stay in the right click menu. */
+static void side_hide_cell_func(GtkCellLayout* layout, GtkCellRenderer* cell,
+                                GtkTreeModel* model, GtkTreeIter* it, gpointer data)
+{
+    g_object_set(cell, "visible", FALSE, NULL);
+}
+
+static gboolean side_renderer_has_content(GtkCellLayout* col, GtkCellRenderer* r)
+{
+    GtkCellArea* area = gtk_cell_layout_get_area(col);
+    static const char* const props[] = { "pixbuf", "gicon", "icon-name", "surface", "stock-id" };
+    guint i;
+
+    for (i = 0; area && i < G_N_ELEMENTS(props); i++)
+        if (gtk_cell_area_attribute_get_column(area, r, props[i]) >= 0)
+            return TRUE;
+    return FALSE;
+}
 
 static void side_label_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
                                  GtkTreeModel* model, GtkTreeIter* it, gpointer data)
@@ -2545,6 +2594,15 @@ static void side_pane_labels_update(FmTabPage* page)
 
     if (!view)
         return;
+    if (!g_object_get_data(G_OBJECT(view), SIDE_FONT_ATTACHED)) /* once per tree view */
+    {
+        side_font_reload();
+        g_object_set_data(G_OBJECT(view), SIDE_FONT_ATTACHED, GINT_TO_POINTER(1));
+        gtk_style_context_add_provider(gtk_widget_get_style_context(GTK_WIDGET(view)),
+                                       GTK_STYLE_PROVIDER(side_font_provider),
+                                       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        hooked = TRUE; /* redraw below */
+    }
     cols = gtk_tree_view_get_columns(view);
     for (l = cols; l; l = l->next)
     {
@@ -2555,6 +2613,16 @@ static void side_pane_labels_update(FmTabPage* page)
         {
             GtkCellRenderer* r = c->data;
 
+            if (GTK_IS_CELL_RENDERER_PIXBUF(r) && FM_IS_PLACES_MODEL(gtk_tree_view_get_model(view))
+                && !g_object_get_data(G_OBJECT(r), SIDE_EJECT_HIDDEN)
+                && !side_renderer_has_content(col, r)) /* the eject button, not the row icon */
+            {
+                g_object_set_data(G_OBJECT(r), SIDE_EJECT_HIDDEN, GINT_TO_POINTER(1));
+                gtk_cell_layout_set_cell_data_func(col, r, side_hide_cell_func, NULL, NULL);
+                g_object_set(r, "visible", FALSE, NULL);
+                hooked = TRUE;
+                continue;
+            }
             if (!GTK_IS_CELL_RENDERER_TEXT(r) || g_object_get_data(G_OBJECT(r), SIDE_LABEL_HOOKED))
                 continue;
             g_object_set_data(G_OBJECT(r), SIDE_LABEL_HOOKED, GINT_TO_POINTER(1));
@@ -2574,6 +2642,21 @@ static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page)
     side_pane_labels_update(page);
 }
 
+/* "changed::side_pane_font" of app_config, connected per page. The provider is
+ * shared and attached to the tree view, so reloading it restyles every side
+ * pane; the rows have to be measured again for the new font. */
+static void on_side_font_changed(FmAppConfig* cfg, FmTabPage* page)
+{
+    GtkTreeView* view = side_pane_view(page);
+
+    side_font_reload();
+    if (!view)
+        return;
+    side_pane_labels_update(page); /* attaches the provider if this view did not have it yet */
+    gtk_tree_view_columns_autosize(view);
+    gtk_widget_queue_resize(GTK_WIDGET(view));
+}
+
 /* "changed::folder_marks" of app_config, connected per page: only the colors
  * change, so a redraw is enough (the data functions run on each draw) */
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page)
@@ -2590,6 +2673,7 @@ static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page)
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page) { }
 static void side_pane_labels_update(FmTabPage* page) { }
 static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page) { }
+static void on_side_font_changed(FmAppConfig* cfg, FmTabPage* page) { }
 static void name_trunc_update(FmTabPage* page) { }
 static void name_trunc_install_hooks(void) { }
 static void view_font_apply(FmTabPage* page) { }
@@ -3198,6 +3282,7 @@ static void fm_tab_page_init(FmTabPage *page)
     name_trunc_install_hooks(); /* once; must run before the first folder view is created */
     g_signal_connect(app_config, "changed::view_font", G_CALLBACK(on_view_font_changed), page);
     g_signal_connect(app_config, "changed::folder_marks", G_CALLBACK(on_folder_marks_changed), page);
+    g_signal_connect(app_config, "changed::side_pane_font", G_CALLBACK(on_side_font_changed), page);
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
     g_signal_connect(page->side_pane, "mode-changed", G_CALLBACK(on_side_pane_mode_labels), page);

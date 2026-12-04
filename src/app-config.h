@@ -118,6 +118,7 @@ struct _FmAppConfig
     gboolean hide_close_btn;
     int max_tab_chars;
     char *view_font;
+    char* side_pane_font;
     int win_width;
     int win_height;
     int splitter_pos;

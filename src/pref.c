@@ -725,6 +725,8 @@ static void on_view_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
     fm_config_emit_changed(fm_config, "view_font");
 }
 
+static GtkSizeGroup* font_label_group = NULL; /* aligns the two font rows; only used while the dialog is built */
+
 static void init_view_font_row(GtkBuilder* builder)
 {
     GObject* anchor = gtk_builder_get_object(builder, "si_unit"); /* a Display tab option */
@@ -750,6 +752,8 @@ static void init_view_font_row(GtkBuilder* builder)
     gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the file view labels"));
     gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
     gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    font_label_group = gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+    gtk_size_group_add_widget(font_label_group, label);
     reset = gtk_button_new_with_label(_("Default"));
     gtk_widget_set_tooltip_text(reset, _("Use the system font"));
 
@@ -773,8 +777,94 @@ static void init_view_font_row(GtkBuilder* builder)
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);
 }
+/* Font of the side pane labels (places and directory tree), the row below the
+ * file view font. Same as above, for app_config->side_pane_font. */
+static void on_side_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
+{
+    char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
+
+    g_free(app_config->side_pane_font);
+    app_config->side_pane_font = (font && *font) ? g_strdup(font) : NULL;
+    g_free(font);
+    gtk_widget_set_sensitive(reset_btn, app_config->side_pane_font != NULL);
+    fm_config_emit_changed(fm_config, "side_pane_font");
+}
+
+static void on_side_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
+{
+    char* def = NULL;
+
+    g_free(app_config->side_pane_font);
+    app_config->side_pane_font = NULL;
+    g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+    if (def)
+    {
+        g_signal_handlers_block_by_func(btn, on_side_font_set, reset_btn);
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_signal_handlers_unblock_by_func(btn, on_side_font_set, reset_btn);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "side_pane_font");
+}
+
+static void init_side_font_row(GtkBuilder* builder)
+{
+    GObject* anchor = gtk_builder_get_object(builder, "si_unit");
+    GtkWidget *box = NULL, *w, *row, *label, *btn, *reset;
+    char* def = NULL;
+
+    for (w = anchor ? gtk_widget_get_parent(GTK_WIDGET(anchor)) : NULL; w; w = gtk_widget_get_parent(w))
+        if (GTK_IS_BOX(w) && gtk_orientable_get_orientation(GTK_ORIENTABLE(w)) == GTK_ORIENTATION_VERTICAL)
+        {
+            box = w;
+            break;
+        }
+    if (!box)
+    {
+        g_warning("pref: no place found for the side pane font option");
+        return;
+    }
+
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Side _pane font:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_font_button_new();
+    gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the side pane labels"));
+    gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    if (font_label_group) /* same label width as the file view font row */
+    {
+        gtk_size_group_add_widget(font_label_group, label);
+        g_object_unref(font_label_group); /* the widgets keep it alive */
+        font_label_group = NULL;
+    }
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use the system font"));
+
+    if (app_config->side_pane_font && app_config->side_pane_font[0])
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), app_config->side_pane_font);
+    else
+    {
+        g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+        if (def)
+            gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(reset, app_config->side_pane_font && app_config->side_pane_font[0]);
+    g_signal_connect(btn, "font-set", G_CALLBACK(on_side_font_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_side_font_reset), btn);
+
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
 #else
 static void init_view_font_row(GtkBuilder* builder) { }
+static void init_side_font_row(GtkBuilder* builder) { }
 #endif
 
 void fm_edit_preference( GtkWindow* parent, int page )
@@ -879,6 +969,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
 #endif
 
         init_view_font_row(builder);
+        init_side_font_row(builder); /* the row below it */
 
         /* 'Layout' tab */
         INIT_BOOL(builder, FmAppConfig, hide_close_btn, NULL);
