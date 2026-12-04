@@ -746,7 +746,9 @@ static gint win_get_splitter_pos(FmMainWin* win)
 {
     gint v = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(win), SPLITTER_POS_KEY));
 
-    return v > 0 ? v - 1 : SPLITTER_POS_DEFAULT;
+    if (v > 0)
+        return v - 1;
+    return app_config->splitter_pos > 0 ? app_config->splitter_pos : SPLITTER_POS_DEFAULT;
 }
 
 static void on_tab_page_splitter_pos_changed(GtkPaned* paned, GParamSpec* ps, FmMainWin* win)

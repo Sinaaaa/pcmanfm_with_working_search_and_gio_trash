@@ -779,6 +779,24 @@ static void init_view_font_row(GtkBuilder* builder)
 }
 /* Font of the side pane labels (places and directory tree), the row below the
  * file view font. Same as above, for app_config->side_pane_font. */
+/* the font the button shows while no side pane font is set: the system font
+ * at the default size of the side pane labels (7 pt, see tab-page.c) */
+static char* side_font_default_name(void)
+{
+    char* def = NULL;
+    PangoFontDescription* desc;
+
+    g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+    if (!def)
+        return NULL;
+    desc = pango_font_description_from_string(def);
+    g_free(def);
+    pango_font_description_set_size(desc, 7 * PANGO_SCALE);
+    def = pango_font_description_to_string(desc);
+    pango_font_description_free(desc);
+    return def;
+}
+
 static void on_side_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
 {
     char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
@@ -796,7 +814,7 @@ static void on_side_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
 
     g_free(app_config->side_pane_font);
     app_config->side_pane_font = NULL;
-    g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+    def = side_font_default_name();
     if (def)
     {
         g_signal_handlers_block_by_func(btn, on_side_font_set, reset_btn);
@@ -806,6 +824,16 @@ static void on_side_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
     }
     gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
     fm_config_emit_changed(fm_config, "side_pane_font");
+}
+
+static void on_side_width_set(GtkSpinButton* spin, gpointer unused)
+{
+    int v = gtk_spin_button_get_value_as_int(spin);
+
+    if (v == app_config->splitter_pos)
+        return;
+    app_config->splitter_pos = v;
+    fm_config_emit_changed(fm_config, "splitter_pos"); /* tab pages move their divider */
 }
 
 static void init_side_font_row(GtkBuilder* builder)
@@ -846,7 +874,7 @@ static void init_side_font_row(GtkBuilder* builder)
         gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), app_config->side_pane_font);
     else
     {
-        g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+        def = side_font_default_name();
         if (def)
             gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
         g_free(def);
@@ -858,6 +886,21 @@ static void init_side_font_row(GtkBuilder* builder)
     gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* width of the side pane, one row below the font */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Side pane _width:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_spin_button_new_with_range(40, 1000, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(btn), app_config->splitter_pos);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    gtk_widget_set_tooltip_text(btn, _("Width of the left pane in pixels"));
+    g_signal_connect(btn, "value-changed", G_CALLBACK(on_side_width_set), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
     gtk_widget_set_margin_top(row, 6);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);

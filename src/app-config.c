@@ -514,7 +514,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     cfg->desktop_section.desktop_fg.red = cfg->desktop_section.desktop_fg.green = cfg->desktop_section.desktop_fg.blue = 65535;
     cfg->win_width = 640;
     cfg->win_height = 480;
-    cfg->splitter_pos = 150;
+    cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
     cfg->desktop_folder_new_win = FALSE;

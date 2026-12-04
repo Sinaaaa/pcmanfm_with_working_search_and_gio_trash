@@ -39,7 +39,7 @@
 #include <string.h>
 #include <fnmatch.h>
 
-#define SIDE_PANE_WIDTH 123 /* WIDTH OF THE LEFT LOCATION PANE */
+#define SIDE_FONT_DEFAULT_SIZE 7 /* pt; used while no side pane font is set */
 
 /* Additional entries for FmFileMenu popup */
 /* it is also used for FmSidePane context menu popup */
@@ -107,6 +107,7 @@ static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page);
 static void side_pane_labels_update(FmTabPage* page);
 static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page);
 static void on_side_font_changed(FmAppConfig* cfg, FmTabPage* page);
+static void on_side_width_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
@@ -1292,6 +1293,7 @@ void fm_tab_page_destroy(GtkObject *object)
     g_signal_handlers_disconnect_by_func(app_config, on_view_font_changed, page);
     g_signal_handlers_disconnect_by_func(app_config, on_folder_marks_changed, page);
     g_signal_handlers_disconnect_by_func(app_config, on_side_font_changed, page);
+    g_signal_handlers_disconnect_by_func(app_config, on_side_width_changed, page);
     free_folder(page);
     if(page->nav_history)
     {
@@ -2504,7 +2506,8 @@ static void side_font_reload(void)
         return;
     if (!side_font_provider)
         side_font_provider = gtk_css_provider_new();
-    css = view_font_to_css(font);
+    css = font ? view_font_to_css(font)
+               : view_font_css(NULL, SIDE_FONT_DEFAULT_SIZE, FALSE, 0, NULL); /* system font, size 7 */
     gtk_css_provider_load_from_data(side_font_provider, css, -1, NULL);
     g_free(css);
     g_free(side_font_loaded);
@@ -3183,18 +3186,6 @@ typedef struct
 
 #define PANED_GUIDE_WIDTH 3
 
-static void set_initial_paned_position(GtkWidget *widget,
-                                       GtkAllocation *allocation,
-                                       gpointer data)
-{
-    g_signal_handlers_disconnect_by_func(
-        widget, set_initial_paned_position, data);
-
-    gtk_paned_set_position(GTK_PANED(widget), GPOINTER_TO_INT(data));
-}
-
-
-
 /* x of the guide line (left edge) in the widget's coordinates */
 static gint _paned_guide_x(GtkWidget *w, gint pos)
 {
@@ -3283,6 +3274,15 @@ static gboolean on_paned_draw(GtkWidget *w, cairo_t *cr, PanedDrag *pd)
 }
 #endif /* GTK >= 3 */
 
+/* "changed::splitter_pos" of app_config (Preferences > Display): move the
+ * divider. main-win.c follows the change through notify::position. */
+static void on_side_width_changed(FmAppConfig* cfg, FmTabPage* page)
+{
+    if (cfg->splitter_pos > 0
+        && gtk_paned_get_position(GTK_PANED(page)) != cfg->splitter_pos)
+        gtk_paned_set_position(GTK_PANED(page), cfg->splitter_pos);
+}
+
 static void fm_tab_page_init(FmTabPage *page)
 {
     GtkPaned* paned = GTK_PANED(page);
@@ -3297,6 +3297,7 @@ static void fm_tab_page_init(FmTabPage *page)
     g_signal_connect(app_config, "changed::view_font", G_CALLBACK(on_view_font_changed), page);
     g_signal_connect(app_config, "changed::folder_marks", G_CALLBACK(on_folder_marks_changed), page);
     g_signal_connect(app_config, "changed::side_pane_font", G_CALLBACK(on_side_font_changed), page);
+    g_signal_connect(app_config, "changed::splitter_pos", G_CALLBACK(on_side_width_changed), page);
     page->side_pane = fm_side_pane_new();
     fm_side_pane_set_mode(page->side_pane, (mode & FM_SP_MODE_MASK));
     g_signal_connect(page->side_pane, "mode-changed", G_CALLBACK(on_side_pane_mode_labels), page);
@@ -3310,7 +3311,6 @@ static void fm_tab_page_init(FmTabPage *page)
 #endif
     /* TODO: add a close button to side pane */
     gtk_paned_add1(paned, GTK_WIDGET(page->side_pane));
-    gtk_paned_set_position(paned, SIDE_PANE_WIDTH);
     focus_chain = g_list_prepend(focus_chain, page->side_pane);
 
     /* setup initial view mode for the tab from configuration */
@@ -3330,9 +3330,6 @@ static void fm_tab_page_init(FmTabPage *page)
     page->views = GTK_BOX(gtk_hbox_new(TRUE, 4));
     gtk_box_pack_start(page->views, view_pane_new(folder_view), TRUE, TRUE, 0);
     gtk_paned_add2(paned, GTK_WIDGET(page->views));
-    g_signal_connect(page, "size-allocate",
-        G_CALLBACK(set_initial_paned_position),
-        GINT_TO_POINTER(SIDE_PANE_WIDTH));
     /* rebuild the view after a drag-and-drop ends; see schedule_drop_rebuild() */
     _attach_drag_end(GTK_WIDGET(page->views), page);    
     focus_chain = g_list_prepend(focus_chain, page->views);
