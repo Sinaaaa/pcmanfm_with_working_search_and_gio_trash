@@ -30,6 +30,13 @@
  * view invisible until it has settled, see the startup veil in tab-page.c */
 gboolean fm_startup_veil = FALSE;
 
+/* Preferences > Display: icon pixel sizes of the S / M / XL / XXL buttons,
+ * font ("Family Style Size", NULL = system font at 9 pt) and height in
+ * pixels (0 = as small as the font allows) of the status bar */
+gint fm_zoom_sizes[4] = { 24, 64, 128, 192 };
+char* fm_statusbar_font = NULL;
+gint fm_statusbar_height = 0;
+
 #include <libfm/fm-gtk.h>
 #include <stdio.h>
 #include <string.h>
@@ -519,6 +526,10 @@ static void fm_app_config_init(FmAppConfig *cfg)
     cfg->win_width = 640;
     cfg->win_height = 480;
     fm_startup_veil = FALSE;
+    fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
+    g_free(fm_statusbar_font);
+    fm_statusbar_font = NULL;
+    fm_statusbar_height = 0;
     cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
@@ -715,6 +726,27 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
 
     fm_key_file_get_int(kf, "ui", "splitter_pos", &cfg->splitter_pos);
     fm_key_file_get_bool(kf, "ui", "startup_veil", &fm_startup_veil);
+    {
+        static const char* const zkeys[4] = { "icon_size_s", "icon_size_m", "icon_size_xl", "icon_size_xxl" };
+        char* sf;
+        int zi;
+
+        for (zi = 0; zi < 4; zi++)
+        {
+            fm_key_file_get_int(kf, "ui", zkeys[zi], &fm_zoom_sizes[zi]);
+            fm_zoom_sizes[zi] = CLAMP(fm_zoom_sizes[zi], 16, 512);
+        }
+        fm_key_file_get_int(kf, "ui", "statusbar_height", &fm_statusbar_height);
+        fm_statusbar_height = CLAMP(fm_statusbar_height, 0, 100);
+        sf = g_key_file_get_string(kf, "ui", "statusbar_font", NULL);
+        if (sf)
+        {
+            g_free(fm_statusbar_font);
+            fm_statusbar_font = sf[0] ? sf : NULL;
+            if (!sf[0])
+                g_free(sf);
+        }
+    }
 
     fm_key_file_get_bool(kf, "ui", "media_in_new_tab", &cfg->media_in_new_tab);
     fm_key_file_get_bool(kf, "ui", "desktop_folder_new_win", &cfg->desktop_folder_new_win);
@@ -1214,6 +1246,11 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
             g_string_append(buf, "maximized=1\n");
         g_string_append_printf(buf, "splitter_pos=%d\n", cfg->splitter_pos);
         g_string_append_printf(buf, "startup_veil=%d\n", fm_startup_veil);
+        g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",
+                               fm_zoom_sizes[0], fm_zoom_sizes[1], fm_zoom_sizes[2], fm_zoom_sizes[3]);
+        g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);
+        if (fm_statusbar_font && fm_statusbar_font[0])
+            g_string_append_printf(buf, "statusbar_font=%s\n", fm_statusbar_font);
         g_string_append_printf(buf, "media_in_new_tab=%d\n", cfg->media_in_new_tab);
         g_string_append_printf(buf, "desktop_folder_new_win=%d\n", cfg->desktop_folder_new_win);
         g_string_append_printf(buf, "change_tab_on_drop=%d\n", cfg->change_tab_on_drop);

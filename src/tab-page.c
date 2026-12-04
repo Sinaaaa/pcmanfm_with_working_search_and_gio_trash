@@ -41,6 +41,8 @@
 
 #define SIDE_FONT_DEFAULT_SIZE 7 /* pt; used while no side pane font is set */
 
+extern gint fm_zoom_sizes[4]; /* app-config.c: icon sizes of the S / M / XL / XXL buttons */
+
 /* Additional entries for FmFileMenu popup */
 /* it is also used for FmSidePane context menu popup */
 static const char folder_menu_xml[]=
@@ -1898,7 +1900,7 @@ static void zoom_global_set(FmStandardViewMode mode, guint size)
  * with the zoom buttons is kept for that window and view mode only, so other
  * windows (and the next launch) are not affected. The value lives in qdata of
  * the toplevel window; a folder with preserved settings still wins over it. */
-#define ZOOM_WINDOW_DEFAULT 64 /* level M, index 1 of zoom_sizes[] in main-win.c */
+#define ZOOM_WINDOW_DEFAULT ((guint)fm_zoom_sizes[1]) /* level M */
 
 static const char* zoom_window_key(FmStandardViewMode mode)
 {
@@ -2018,7 +2020,7 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
  */
 #if GTK_CHECK_VERSION(3, 0, 0)
 #define NAME_TRUNC_KEEP     15
-#define NAME_TRUNC_MAX_SIZE 44 /* icon sizes below it are level S, see zoom_level_for_size() */
+#define NAME_TRUNC_MAX_SIZE ((guint)((fm_zoom_sizes[0] + fm_zoom_sizes[1]) / 2)) /* icon sizes below it are level S */
 #define NAME_TRUNC_STATE    "fm-name-trunc"
 #define NAME_TRUNC_HOOKED   "fm-name-trunc-hooked"
 /* 0: a selected row keeps the theme's selection colors (a mark is not visible

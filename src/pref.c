@@ -837,6 +837,9 @@ static void on_side_width_set(GtkSpinButton* spin, gpointer unused)
 }
 
 extern gboolean fm_startup_veil; /* app-config.c */
+extern gint fm_zoom_sizes[4];
+extern char* fm_statusbar_font;
+extern gint fm_statusbar_height;
 
 static GtkWidget* find_vbox(GtkWidget* w)
 {
@@ -889,6 +892,147 @@ static void init_startup_veil_row(GtkBuilder* builder)
     gtk_widget_set_margin_top(btn, 6);
     gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
     gtk_widget_show(btn);
+}
+
+/* ---- status bar font / height and the icon sizes of the S/M/XL/XXL buttons ---- */
+
+/* system font at 9 pt: what the status bar uses while no font is set */
+static char* status_font_default_name(void)
+{
+    char* def = NULL;
+    PangoFontDescription* desc;
+
+    g_object_get(gtk_settings_get_default(), "gtk-font-name", &def, NULL);
+    if (!def)
+        return NULL;
+    desc = pango_font_description_from_string(def);
+    g_free(def);
+    pango_font_description_set_size(desc, 9 * PANGO_SCALE);
+    def = pango_font_description_to_string(desc);
+    pango_font_description_free(desc);
+    return def;
+}
+
+static void on_status_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
+{
+    char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
+
+    g_free(fm_statusbar_font);
+    fm_statusbar_font = (font && *font) ? g_strdup(font) : NULL;
+    g_free(font);
+    gtk_widget_set_sensitive(reset_btn, fm_statusbar_font != NULL);
+    fm_config_emit_changed(fm_config, "statusbar_style");
+}
+
+static void on_status_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
+{
+    char* def = status_font_default_name();
+
+    g_free(fm_statusbar_font);
+    fm_statusbar_font = NULL;
+    if (def)
+    {
+        g_signal_handlers_block_by_func(btn, on_status_font_set, reset_btn);
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_signal_handlers_unblock_by_func(btn, on_status_font_set, reset_btn);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "statusbar_style");
+}
+
+static void on_status_height_set(GtkSpinButton* spin, gpointer unused)
+{
+    fm_statusbar_height = gtk_spin_button_get_value_as_int(spin);
+    fm_config_emit_changed(fm_config, "statusbar_style");
+}
+
+/* applies to the next click on a button (and to new windows) */
+static void on_zoom_size_set(GtkSpinButton* spin, gpointer idx)
+{
+    fm_zoom_sizes[GPOINTER_TO_INT(idx)] = gtk_spin_button_get_value_as_int(spin);
+}
+
+static void init_status_and_zoom_rows(GtkBuilder* builder)
+{
+    GObject* anchor = gtk_builder_get_object(builder, "si_unit"); /* a Display tab option */
+    GtkWidget *box = NULL, *w, *row, *label, *btn, *reset;
+    static const char* const names[4] = { "S", "M", "XL", "XXL" };
+    char* def;
+    int i;
+
+    for (w = anchor ? gtk_widget_get_parent(GTK_WIDGET(anchor)) : NULL; w; w = gtk_widget_get_parent(w))
+        if (GTK_IS_BOX(w) && gtk_orientable_get_orientation(GTK_ORIENTABLE(w)) == GTK_ORIENTATION_VERTICAL)
+        {
+            box = w;
+            break;
+        }
+    if (!box)
+    {
+        g_warning("pref: no place found for the status bar and icon size options");
+        return;
+    }
+
+    /* status bar font */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Status _bar font:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_font_button_new();
+    gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the status bar"));
+    gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use the system font at 9 pt"));
+    if (fm_statusbar_font && fm_statusbar_font[0])
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), fm_statusbar_font);
+    else if ((def = status_font_default_name()))
+    {
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(reset, fm_statusbar_font && fm_statusbar_font[0]);
+    g_signal_connect(btn, "font-set", G_CALLBACK(on_status_font_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_status_font_reset), btn);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* status bar height */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Status bar _height (px):"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_spin_button_new_with_range(0, 100, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(btn), fm_statusbar_height);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    gtk_widget_set_tooltip_text(btn, _("0: as small as the font allows"));
+    g_signal_connect(btn, "value-changed", G_CALLBACK(on_status_height_set), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* icon sizes of the four size buttons in the toolbar */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new(_("Icon sizes (px):"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    for (i = 0; i < 4; i++)
+    {
+        label = gtk_label_new(names[i]);
+        btn = gtk_spin_button_new_with_range(16, 512, 1);
+        gtk_entry_set_width_chars(GTK_ENTRY(btn), 4);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(btn), fm_zoom_sizes[i]);
+        g_signal_connect(btn, "value-changed", G_CALLBACK(on_zoom_size_set), GINT_TO_POINTER(i));
+        gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+    }
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
 }
 
 static void init_side_font_row(GtkBuilder* builder)
@@ -964,6 +1108,7 @@ static void init_side_font_row(GtkBuilder* builder)
 static void init_view_font_row(GtkBuilder* builder) { }
 static void init_side_font_row(GtkBuilder* builder) { }
 static void init_startup_veil_row(GtkBuilder* builder) { }
+static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
 void fm_edit_preference( GtkWindow* parent, int page )
@@ -1070,6 +1215,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_view_font_row(builder);
         init_side_font_row(builder); /* the row below it */
         init_startup_veil_row(builder);
+        init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */
         INIT_BOOL(builder, FmAppConfig, hide_close_btn, NULL);

@@ -48,6 +48,12 @@
 
 #include "gseal-gtk-compat.h"
 
+/* app-config.c: icon sizes of the S / M / XL / XXL buttons, status bar font
+ * ("Family Style Size", NULL = system font at 9 pt) and height (0 = automatic) */
+extern gint fm_zoom_sizes[4];
+extern char* fm_statusbar_font;
+extern gint fm_statusbar_height;
+
 #if GTK_CHECK_VERSION(3, 0, 0)
 static void fm_main_win_destroy(GtkWidget *object);
 #else
@@ -970,6 +976,95 @@ static void apply_compact_statusbar_recursive(GtkWidget *widget, gpointer data)
     }
 }
 
+/* One provider for all windows; it carries the status bar font, so that a
+ * change in Preferences can be applied live by loading it again. */
+static GtkCssProvider *statusbar_screen_provider = NULL;
+
+/* font-family / -size / -weight / -style from fm_statusbar_font; the size is 9pt
+ * as long as no font is set */
+static char *statusbar_font_css(void)
+{
+    PangoFontDescription *desc = (fm_statusbar_font && fm_statusbar_font[0])
+                                 ? pango_font_description_from_string(fm_statusbar_font) : NULL;
+    GString *css = g_string_new(NULL);
+    char num[G_ASCII_DTOSTR_BUF_SIZE];
+    double size = 9.0;
+    gboolean absolute = FALSE;
+
+    if (desc)
+    {
+        PangoFontMask set = pango_font_description_get_set_fields(desc);
+
+        if ((set & PANGO_FONT_MASK_FAMILY) && pango_font_description_get_family(desc))
+        {
+            char *fam = g_strdup(pango_font_description_get_family(desc));
+
+            g_strdelimit(fam, "\"\\;{}", ' '); /* nothing that could end the CSS value */
+            g_string_append_printf(css, "  font-family: \"%s\";", fam);
+            g_free(fam);
+        }
+        if ((set & PANGO_FONT_MASK_SIZE) && pango_font_description_get_size(desc) > 0)
+        {
+            size = pango_font_description_get_size(desc) / (double)PANGO_SCALE;
+            absolute = pango_font_description_get_size_is_absolute(desc);
+        }
+        if (set & PANGO_FONT_MASK_WEIGHT)
+            g_string_append_printf(css, "  font-weight: %d;", (int)pango_font_description_get_weight(desc));
+        if (set & PANGO_FONT_MASK_STYLE)
+        {
+            PangoStyle st = pango_font_description_get_style(desc);
+
+            if (st == PANGO_STYLE_ITALIC)
+                g_string_append(css, "  font-style: italic;");
+            else if (st == PANGO_STYLE_OBLIQUE)
+                g_string_append(css, "  font-style: oblique;");
+        }
+        pango_font_description_free(desc);
+    }
+    g_ascii_dtostr(num, sizeof(num), size);
+    g_string_append_printf(css, "  font-size: %s%s;", num, absolute ? "px" : "pt");
+    return g_string_free(css, FALSE);
+}
+
+static void statusbar_style_reload(void)
+{
+    char *font, *css;
+
+    if (!statusbar_screen_provider)
+        return;
+    font = statusbar_font_css();
+    css = g_strdup_printf(".compact-statusbar,"
+                          ".compact-statusbar *,"
+                          "statusbar,"
+                          "statusbar * {"
+                          "  padding: 0px;"
+                          "  margin: 0px;"
+                          "  border-spacing: 0px;"
+                          "  border-width: 0px;"
+                          "  min-height: 0px;"
+                          "  min-width: 0px;"
+                          "%s"
+                          "}", font);
+    gtk_css_provider_load_from_data(statusbar_screen_provider, css, -1, NULL);
+    g_free(css);
+    g_free(font);
+}
+
+/* height of the bar: 1 asks for no more than the font needs */
+static void statusbar_apply_height(FmMainWin *win)
+{
+    if (win && win->statusbar)
+        gtk_widget_set_size_request(GTK_WIDGET(win->statusbar), -1,
+                                    fm_statusbar_height > 0 ? fm_statusbar_height : 1);
+}
+
+/* "changed::statusbar_style" (Preferences > Display) */
+static void on_statusbar_style_changed(FmAppConfig *cfg, FmMainWin *win)
+{
+    statusbar_style_reload();
+    statusbar_apply_height(win);
+}
+
 static void shrink_statusbar_now(FmMainWin *win)
 {
     GdkScreen *screen;
@@ -983,20 +1078,6 @@ static void shrink_statusbar_now(FmMainWin *win)
         "  border-top-width: 0px;"
         "  border-bottom-width: 0px;"
         "  min-height: 1px;"
-        "  font-size: 9pt;"
-        "}";
-    const char *screen_css =
-        ".compact-statusbar,"
-        ".compact-statusbar *,"
-        "statusbar,"
-        "statusbar * {"
-        "  padding: 0px;"
-        "  margin: 0px;"
-        "  border-spacing: 0px;"
-        "  border-width: 0px;"
-        "  min-height: 0px;"
-        "  min-width: 0px;"
-        "  font-size: 9pt;"
         "}";
     GtkWidget *parent;
 
@@ -1004,27 +1085,20 @@ static void shrink_statusbar_now(FmMainWin *win)
         return;
 
     screen = gtk_widget_get_screen(GTK_WIDGET(win));
-    if (screen && !g_object_get_data(G_OBJECT(screen), "fm-compact-statusbar-screen-css"))
-    {
-        GtkCssProvider *screen_provider = gtk_css_provider_new();
-
-        gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->statusbar)),
+    gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->statusbar)),
+                                "compact-statusbar");
+    if (win->vol_status)
+        gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->vol_status)),
                                     "compact-statusbar");
-        if (win->vol_status)
-        {
-            gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->vol_status)),
-                                        "compact-statusbar");
-        }
-        gtk_css_provider_load_from_data(screen_provider, screen_css, -1, NULL);
+    if (screen && !statusbar_screen_provider)
+    {
+        statusbar_screen_provider = gtk_css_provider_new();
         gtk_style_context_add_provider_for_screen(
             screen,
-            GTK_STYLE_PROVIDER(screen_provider),
+            GTK_STYLE_PROVIDER(statusbar_screen_provider),
             GTK_STYLE_PROVIDER_PRIORITY_USER);
-        g_object_set_data_full(G_OBJECT(screen),
-                               "fm-compact-statusbar-screen-css",
-                               screen_provider,
-                               g_object_unref);
     }
+    statusbar_style_reload();
 
     provider = gtk_css_provider_new();
     gtk_css_provider_load_from_data(provider, css, -1, NULL);
@@ -1043,6 +1117,7 @@ static void shrink_statusbar_now(FmMainWin *win)
             GTK_STYLE_PROVIDER(provider),
             GTK_STYLE_PROVIDER_PRIORITY_USER);
     }
+    statusbar_apply_height(win);
 
     g_object_unref(provider);
 }
@@ -1419,6 +1494,10 @@ static void fm_main_win_init(FmMainWin *win)
     win->statusbar_ctx2 = gtk_statusbar_get_context_id(win->statusbar, "status2");
     g_signal_connect(app_config, "changed::statusbar",
                      G_CALLBACK(on_statusbar_changed), win);
+#if GTK_CHECK_VERSION(3, 0, 0)
+    g_signal_connect(app_config, "changed::statusbar_style",
+                     G_CALLBACK(on_statusbar_style_changed), win);
+#endif
 
     g_object_unref(act_grp);
     win->ui = ui;
@@ -1471,6 +1550,9 @@ static void fm_main_win_destroy(GtkObject *object)
         g_signal_handlers_disconnect_by_func(win->notebook, on_notebook_page_removed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_toolsbar_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_statusbar_changed, win);
+#if GTK_CHECK_VERSION(3, 0, 0)
+        g_signal_handlers_disconnect_by_func(app_config, on_statusbar_style_changed, win);
+#endif
         g_signal_handlers_disconnect_by_func(app_config, on_always_show_tabs_changed, win);
 
         gtk_window_group_remove_window(win->win_group, GTK_WINDOW(win));
@@ -2884,15 +2966,25 @@ static void bounce_action(GtkAction* act, FmMainWin* win)
 /* Icon size: four levels only. Changing the size rebuilds the view, see
  * fm_tab_page_set_zoom_size(); with preserved folder settings it is stored for
  * the folder only. */
-static const guint zoom_sizes[4] = { 24, 64, 128, 192 };
+/* the sizes are set in Preferences > Display (fm_zoom_sizes) */
 
+/* the level whose size is the closest one */
 static guint zoom_level_for_size(guint size)
 {
-    if (size < 44)
-        return 0;
-    if (size < 96)
-        return 1;
-    return size < 160 ? 2 : 3;
+    guint i, best = 0, best_d = G_MAXUINT;
+
+    for (i = 0; i < 4; i++)
+    {
+        guint s = (guint)fm_zoom_sizes[i];
+        guint d = size > s ? size - s : s - size;
+
+        if (d < best_d)
+        {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
 }
 
 static void update_zoom_buttons(FmMainWin* win)
@@ -2914,7 +3006,7 @@ static void set_zoom_level(FmMainWin* win, guint level)
 {
     if (level > 3 || !win->current_page)
         return;
-    fm_tab_page_set_zoom_size(win->current_page, zoom_sizes[level]);
+    fm_tab_page_set_zoom_size(win->current_page, (guint)fm_zoom_sizes[level]);
     update_zoom_buttons(win);
 }
 
