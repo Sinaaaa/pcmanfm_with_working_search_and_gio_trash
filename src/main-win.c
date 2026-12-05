@@ -53,6 +53,7 @@
  * ("Family Style Size", NULL = system font at 9 pt) and height (0 = automatic) */
 extern gint fm_zoom_sizes[4];
 extern void fm_tab_page_veil_next(void); /* tab-page.c: veil the first tab of a new window */
+extern void fm_tab_page_veil_view_change(FmTabPage* page, guint new_size); /* tab-page.c: hide + fade in the view while it is rebuilt */
 extern char* fm_statusbar_font;
 extern gint fm_statusbar_height;
 extern char* fm_menubar_font;
@@ -3688,9 +3689,14 @@ void fm_main_win_set_zoom_level_size(int level, int new_size)
 
 static void on_zoom_button_clicked(GtkToolButton* btn, FmMainWin* win)
 {
+    guint level;
+
     if (win->in_update)
         return;
-    set_zoom_level(win, GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(btn), "fm-zoom-level")));
+    level = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(btn), "fm-zoom-level"));
+    if (level <= 3 && win->current_page) /* hide the view while it is rebuilt, then fade it in */
+        fm_tab_page_veil_view_change(win->current_page, (guint)fm_zoom_sizes[level]);
+    set_zoom_level(win, level);
 }
 
 static void step_zoom(FmMainWin* win, int delta)

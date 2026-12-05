@@ -1779,6 +1779,7 @@ static gboolean veil_timeout_cb(gpointer data)
 }
 
 static void veil_on_size_allocate(GtkWidget* w, GdkRectangle* alloc, FmTabPage* page);
+static void veil_schedule_lift(FmTabPage* page);
 
 /* hide the view and start waiting for the folder; starts over if a veil is active */
 static void veil_begin(FmTabPage* page, gboolean folder_veil)
@@ -1837,6 +1838,18 @@ static void veil_apply(FmTabPage* page)
     veil_begin(page, FALSE);
 }
 
+/* The size buttons (S, M, L, H) were pressed: the view is rebuilt with the new
+ * icon size; hide it meanwhile and fade it in, with the folder veil settings. */
+void fm_tab_page_veil_view_change(FmTabPage* page, guint new_size)
+{
+    if (!fm_folder_veil || new_size == fm_tab_page_get_zoom_size(page))
+        return; /* disabled, or nothing is going to change */
+    if (g_object_get_data(G_OBJECT(page), VEIL_KEY))
+        return; /* a veil is active already and covers the change */
+    veil_begin(page, TRUE);
+    veil_schedule_lift(page); /* nothing is loading: count down right away */
+}
+
 /* a folder is going to be loaded (a new folder, or a reload): hide the view until it is ready */
 static void veil_folder_start(FmTabPage* page, gboolean incremental)
 {
@@ -1888,6 +1901,7 @@ static void veil_on_size_allocate(GtkWidget* w, GdkRectangle* alloc, FmTabPage* 
 }
 #else
 void fm_tab_page_veil_next(void) { }
+void fm_tab_page_veil_view_change(FmTabPage* page, guint new_size) { }
 static void veil_apply(FmTabPage* page) { }
 static void veil_folder_start(FmTabPage* page, gboolean incremental) { }
 static void veil_schedule_lift(FmTabPage* page) { }

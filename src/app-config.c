@@ -31,8 +31,8 @@
 gboolean fm_startup_veil = TRUE;
 gint fm_startup_veil_settle_ms = 10; /* quiet time before the veiled view is shown, ms */
 gboolean fm_folder_veil = TRUE;          /* hide + fade in the view on every folder change / reload */
-gint fm_folder_veil_settle_ms = 10;
-gint fm_folder_veil_ms = 300;
+gint fm_folder_veil_settle_ms = 0;
+gint fm_folder_veil_ms = 150;
 gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = show it at once */
 
 /* Preferences > Display: icon pixel sizes of the S / M / XL / XXL buttons,
@@ -539,8 +539,8 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_startup_veil_ms = 300;
     fm_startup_veil_settle_ms = 10;
     fm_folder_veil = TRUE;
-    fm_folder_veil_ms = 300;
-    fm_folder_veil_settle_ms = 10;
+    fm_folder_veil_ms = 150;
+    fm_folder_veil_settle_ms = 0;
     fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
     g_free(fm_statusbar_font);
     fm_statusbar_font = NULL;
