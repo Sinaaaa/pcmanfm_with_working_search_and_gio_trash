@@ -985,7 +985,7 @@ static GtkCssProvider *statusbar_screen_provider = NULL;
 
 /* font-family / -size / -weight / -style from fm_statusbar_font; the size is 9pt
  * as long as no font is set */
-static char *font_to_css(const char *font, double size)
+static char *font_to_css(const char *font, double size, gboolean keep_size)
 {
     PangoFontDescription *desc = (font && font[0])
                                  ? pango_font_description_from_string(font) : NULL;
@@ -1005,7 +1005,7 @@ static char *font_to_css(const char *font, double size)
             g_string_append_printf(css, "  font-family: \"%s\";", fam);
             g_free(fam);
         }
-        if ((set & PANGO_FONT_MASK_SIZE) && pango_font_description_get_size(desc) > 0)
+        if (keep_size && (set & PANGO_FONT_MASK_SIZE) && pango_font_description_get_size(desc) > 0)
         {
             size = pango_font_description_get_size(desc) / (double)PANGO_SCALE;
             absolute = pango_font_description_get_size_is_absolute(desc);
@@ -1033,11 +1033,12 @@ static char *font_to_css(const char *font, double size)
 
 static void statusbar_style_reload(void)
 {
-    char *font, *css;
+    char *font, *find_font, *css;
 
     if (!statusbar_screen_provider)
         return;
-    font = font_to_css(fm_statusbar_font, 9.0);
+    font = font_to_css(fm_statusbar_font, 9.0, TRUE);
+    find_font = font_to_css(fm_statusbar_font, 0, FALSE); /* the find box keeps its usual size */
     css = g_strdup_printf(".compact-statusbar,"
                           ".compact-statusbar *,"
                           "statusbar,"
@@ -1049,10 +1050,15 @@ static void statusbar_style_reload(void)
                           "  min-height: 0px;"
                           "  min-width: 0px;"
                           "%s"
-                          "}", font);
+                          "}"
+                          /* the find box of the file view (see find_popup_map_hook()) */
+                          ".fm-find-popup, .fm-find-popup * {"
+                          "%s"
+                          "}", font, find_font);
     gtk_css_provider_load_from_data(statusbar_screen_provider, css, -1, NULL);
     g_free(css);
     g_free(font);
+    g_free(find_font);
 }
 
 /* height of the bar: 1 asks for no more than the font needs */
@@ -1075,7 +1081,7 @@ static void menubar_style_reload(void)
 
     if (!menubar_provider)
         return;
-    font = font_to_css(fm_menubar_font, 0); /* no font set: the theme's */
+    font = font_to_css(fm_menubar_font, 0, TRUE); /* no font set: the theme's */
     css = g_strdup_printf("menubar {"
                           "  padding-top: 0px;"
                           "  padding-bottom: 0px;"
@@ -1183,7 +1189,7 @@ static void toolbar_style_reload(void)
 
     if (!toolbar_provider)
         return;
-    font = font_to_css(fm_location_font, 0); /* no font set: the theme's */
+    font = font_to_css(fm_location_font, 0, TRUE); /* no font set: the theme's */
     /* the size buttons (S, M, XL, XXL) take the font of the location bar; their
      * size follows the icon size, and their buttons shrink with it */
     if (fm_toolbar_icon_size > 0)
@@ -1364,6 +1370,95 @@ static void on_toolbar_style_changed(FmAppConfig *cfg, FmMainWin *win)
 {
     toolbar_style_reload();
     toolbar_apply_icon_size(win);
+}
+
+/* ---- the find box of the file view ----
+ *
+ * The box that opens when typing in the file view is a popup window with an
+ * entry in it. GTK puts it below the bottom edge of the view, where the status
+ * bar used to be, so with a small status bar it sticks out of the window.
+ * Whatever view code opens it, it is caught here when it is about to be shown:
+ * it gets the class "fm-find-popup" (the font family of the status bar, see
+ * statusbar_style_reload()) and is moved into the bottom right corner of the
+ * file view. */
+#define FM_IS_MAIN_WIN_(obj) G_TYPE_CHECK_INSTANCE_TYPE((obj), FM_MAIN_WIN_TYPE)
+
+static GtkWidget *find_entry_in(GtkWidget *w)
+{
+    GtkWidget *found = NULL;
+
+    if (GTK_IS_ENTRY(w))
+        return w;
+    if (GTK_IS_CONTAINER(w))
+    {
+        GList *children = gtk_container_get_children(GTK_CONTAINER(w)), *l;
+
+        for (l = children; l && !found; l = l->next)
+            found = find_entry_in(GTK_WIDGET(l->data));
+        g_list_free(children);
+    }
+    return found;
+}
+
+static GtkWindow *find_popup_main_win(GtkWindow *popup)
+{
+    GtkWindow *parent = gtk_window_get_transient_for(popup);
+    GList *tops, *l;
+
+    if (parent && FM_IS_MAIN_WIN_(parent))
+        return parent;
+    tops = gtk_window_list_toplevels();
+    parent = NULL;
+    for (l = tops; l; l = l->next)
+        if (FM_IS_MAIN_WIN_(l->data) && gtk_window_is_active(GTK_WINDOW(l->data)))
+            parent = GTK_WINDOW(l->data);
+    g_list_free(tops);
+    return parent;
+}
+
+static gboolean find_popup_map_hook(GSignalInvocationHint *hint, guint n_values,
+                                    const GValue *values, gpointer data)
+{
+    GtkWidget *w = g_value_get_object(&values[0]);
+    GtkWindow *main_win;
+    GtkWidget *view;
+    GdkWindow *vw;
+    GtkRequisition req;
+    int vx, vy, x, y;
+
+    GtkWidget *entry;
+
+    if (!GTK_IS_WINDOW(w))
+        return TRUE;
+    entry = find_entry_in(w);
+    if (gtk_window_get_window_type(GTK_WINDOW(w)) != GTK_WINDOW_POPUP
+        || !entry) /* not a popup with an entry: a tooltip, a completion list, ... */
+        return TRUE;
+    gtk_style_context_add_class(gtk_widget_get_style_context(w), "fm-find-popup");
+    main_win = find_popup_main_win(GTK_WINDOW(w));
+    if (!main_win || !FM_MAIN_WIN(main_win)->folder_view)
+        return TRUE;
+    view = gtk_bin_get_child(GTK_BIN(FM_MAIN_WIN(main_win)->folder_view));
+    vw = view ? gtk_widget_get_window(view) : NULL;
+    if (!vw)
+        return TRUE;
+    gdk_window_get_origin(vw, &vx, &vy);
+    gtk_widget_get_preferred_size(w, &req, NULL);
+    x = vx + gdk_window_get_width(vw) - req.width;
+    y = vy + gdk_window_get_height(vw) - req.height;
+    gtk_window_move(GTK_WINDOW(w), MAX(x, vx), MAX(y, vy));
+    return TRUE; /* stay installed */
+}
+
+static void find_popup_hook_install(void)
+{
+    static gboolean done = FALSE;
+
+    if (done)
+        return;
+    done = TRUE;
+    g_signal_add_emission_hook(g_signal_lookup("map", GTK_TYPE_WIDGET), 0,
+                               find_popup_map_hook, NULL, NULL);
 }
 
 /* "changed::menubar_style" (Preferences > Display) */
@@ -1710,6 +1805,7 @@ static void fm_main_win_init(FmMainWin *win)
 #if GTK_CHECK_VERSION(3, 0, 0)
     menubar_style_init(GTK_WIDGET(win));
     menubar_tag_init(menubar);
+    find_popup_hook_install();
     g_signal_connect(app_config, "changed::menubar_style", G_CALLBACK(on_menubar_style_changed), win);
 #endif
     gtk_box_pack_start( vbox, clip_wrap(GTK_WIDGET(win->toolbar)), FALSE, TRUE, 0 );
