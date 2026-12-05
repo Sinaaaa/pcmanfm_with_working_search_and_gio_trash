@@ -1403,18 +1403,18 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
 #endif
             if(size_str)
             {
-                /* Note to translators: this is the information (name, size, type)
+                /* Note to translators: this is the information (size, name, type)
                    about the selected file in the status bar */
-                g_string_printf(str, _("\"%s\" (%s) %s"),
-                            fm_file_info_get_disp_name(fi),
+                g_string_printf(str, _("%s, %s, %s"),
                             size_str ? size_str : "",
+                            fm_file_info_get_disp_name(fi),
                             fm_file_info_get_desc(fi));
             }
             else
             {
                 /* Note to translators: this is the information (name, type)
                    about the selected file in the status bar */
-                g_string_printf(str, _("\"%s\" %s"),
+                g_string_printf(str, _("%s, %s"),
                             fm_file_info_get_disp_name(fi),
                             fm_file_info_get_desc(fi));
             }
