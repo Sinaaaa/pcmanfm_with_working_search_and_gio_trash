@@ -51,6 +51,7 @@
 /* app-config.c: icon sizes of the S / M / L / H buttons, status bar font
  * ("Family Style Size", NULL = system font at 9 pt) and height (0 = automatic) */
 extern gint fm_zoom_sizes[4];
+extern void fm_tab_page_veil_next(void); /* tab-page.c: veil the first tab of a new window */
 extern char* fm_statusbar_font;
 extern gint fm_statusbar_height;
 extern char* fm_menubar_font;
@@ -3297,6 +3298,7 @@ FmMainWin* fm_main_win_add_win(FmMainWin* win, FmPath* path)
     gtk_widget_show_all(GTK_WIDGET(win));
     g_signal_connect(win, "window-state-event", G_CALLBACK(on_window_state_event), win);
     /* create new tab */
+    fm_tab_page_veil_next(); /* startup veil, if enabled: for every new window, not only the first */
     fm_main_win_add_tab(win, path);
     gtk_window_present(GTK_WINDOW(win));
     /* set toolbar visibility and menu toggleables from config */
