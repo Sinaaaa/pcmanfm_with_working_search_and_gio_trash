@@ -38,6 +38,8 @@ char* fm_statusbar_font = NULL;
 gint fm_statusbar_height = 0;
 char* fm_location_font = NULL; /* font of the location bar; NULL = the theme's */
 gint fm_toolbar_icon_size = 0; /* pixel size of the toolbar icons and size buttons; 0 = the theme's */
+char* fm_tabs_font = NULL; /* font of the tab labels; NULL = the theme's */
+gint fm_tab_height = 0; /* height of the tabs in pixels; 0 = the theme's */
 char* fm_menubar_font = NULL; /* font of the menu titles (File, Edit, ...); NULL = the theme's */
 
 #include <libfm/fm-gtk.h>
@@ -538,6 +540,9 @@ static void fm_app_config_init(FmAppConfig *cfg)
     g_free(fm_location_font);
     fm_location_font = NULL;
     fm_toolbar_icon_size = 0;
+    g_free(fm_tabs_font);
+    fm_tabs_font = NULL;
+    fm_tab_height = 0;
     cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
@@ -746,6 +751,16 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
         }
         fm_key_file_get_int(kf, "ui", "statusbar_height", &fm_statusbar_height);
         fm_statusbar_height = CLAMP(fm_statusbar_height, 0, 100);
+        sf = g_key_file_get_string(kf, "ui", "tab_font", NULL);
+        if (sf)
+        {
+            g_free(fm_tabs_font);
+            fm_tabs_font = sf[0] ? sf : NULL;
+            if (!sf[0])
+                g_free(sf);
+        }
+        fm_key_file_get_int(kf, "ui", "tab_height", &fm_tab_height);
+        fm_tab_height = CLAMP(fm_tab_height, 0, 100);
         sf = g_key_file_get_string(kf, "ui", "location_font", NULL);
         if (sf)
         {
@@ -1277,6 +1292,9 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);
         if (fm_statusbar_font && fm_statusbar_font[0])
             g_string_append_printf(buf, "statusbar_font=%s\n", fm_statusbar_font);
+        if (fm_tabs_font && fm_tabs_font[0])
+            g_string_append_printf(buf, "tab_font=%s\n", fm_tabs_font);
+        g_string_append_printf(buf, "tab_height=%d\n", fm_tab_height);
         if (fm_location_font && fm_location_font[0])
             g_string_append_printf(buf, "location_font=%s\n", fm_location_font);
         g_string_append_printf(buf, "toolbar_icon_size=%d\n", fm_toolbar_icon_size);

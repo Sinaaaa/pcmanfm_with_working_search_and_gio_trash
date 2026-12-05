@@ -21,9 +21,9 @@
  *      MA 02110-1301, USA.
  */
 
-/* icon of the "Go" button right of the location bar: a right pointing arrow.
- * Other ideas: "media-playback-start-symbolic" (a triangle), "go-jump-symbolic" */
-#define FM_GO_BUTTON_ICON "go-next-symbolic"
+/* icon of the "Go" button right of the location bar: a right pointing triangle.
+ * Other ideas: "go-next-symbolic" (an arrow), "go-jump-symbolic" */
+#define FM_GO_BUTTON_ICON "media-playback-start-symbolic"
 
 
 /* this file is included by main-win.c */

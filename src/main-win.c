@@ -48,12 +48,14 @@
 
 #include "gseal-gtk-compat.h"
 
-/* app-config.c: icon sizes of the S / M / XL / XXL buttons, status bar font
+/* app-config.c: icon sizes of the S / M / L / H buttons, status bar font
  * ("Family Style Size", NULL = system font at 9 pt) and height (0 = automatic) */
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern gint fm_statusbar_height;
 extern char* fm_menubar_font;
+extern char* fm_tabs_font;
+extern gint fm_tab_height;
 extern char* fm_location_font;
 extern gint fm_toolbar_icon_size;
 
@@ -1335,7 +1337,16 @@ static void toolbar_apply_icon_size(FmMainWin *win)
         /* every item but the one with the location bar (the history button is
          * not a GtkToolButton) */
         if (!win->location || !gtk_widget_is_ancestor(GTK_WIDGET(win->location), GTK_WIDGET(item)))
+        {
             toolbar_set_image_size(GTK_WIDGET(item), GINT_TO_POINTER(fm_toolbar_icon_size > 0 ? fm_toolbar_icon_size : -1));
+            /* A toolbar makes all "homogeneous" items as wide as the widest one (that is
+             * why S was as wide as XXL): with a custom size every button gets the width
+             * of its own content. */
+            if (fm_toolbar_icon_size > 0)
+                gtk_tool_item_set_homogeneous(item, FALSE);
+            else if (GTK_IS_TOOL_BUTTON(item))
+                gtk_tool_item_set_homogeneous(item, TRUE); /* the default of tool buttons */
+        }
     }
 }
 
@@ -1459,6 +1470,63 @@ static void find_popup_hook_install(void)
     done = TRUE;
     g_signal_add_emission_hook(g_signal_lookup("map", GTK_TYPE_WIDGET), 0,
                                find_popup_map_hook, NULL, NULL);
+}
+
+/* ---- tabs: font of the labels and height of the tabs ----
+ *
+ * The notebook of the window carries the class "fm-main-tabs". A height above
+ * 0 takes the vertical padding of the tabs and of their close buttons away
+ * and sets the height of the tab instead; the font can make it taller still. */
+static GtkCssProvider *tabs_provider = NULL;
+
+static void tabs_style_reload(void)
+{
+    char *font, *height = NULL, *css;
+
+    if (!tabs_provider)
+        return;
+    font = font_to_css(fm_tabs_font, 0, TRUE); /* no font set: the theme's */
+    if (fm_tab_height > 0)
+        height = g_strdup_printf(".fm-main-tabs tab {"
+                                 "  padding-top: 0px;"
+                                 "  padding-bottom: 0px;"
+                                 "  margin-top: 0px;"
+                                 "  margin-bottom: 0px;"
+                                 "  min-height: %dpx;"
+                                 "}"
+                                 ".fm-main-tabs tab button {"
+                                 "  padding: 0px;"
+                                 "  margin: 0px;"
+                                 "  min-width: 0px;"
+                                 "  min-height: 0px;"
+                                 "}", fm_tab_height);
+    css = g_strdup_printf(".fm-main-tabs tab, .fm-main-tabs tab label {%s}%s", font, height ? height : "");
+    gtk_css_provider_load_from_data(tabs_provider, css, -1, NULL);
+    g_free(css);
+    g_free(font);
+    g_free(height);
+}
+
+static void tabs_style_init(FmMainWin *win)
+{
+    GdkScreen *screen = gtk_widget_get_screen(GTK_WIDGET(win));
+
+    if (!tabs_provider && screen)
+    {
+        tabs_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(
+            screen,
+            GTK_STYLE_PROVIDER(tabs_provider),
+            GTK_STYLE_PROVIDER_PRIORITY_USER);
+    }
+    gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(win->notebook)), "fm-main-tabs");
+    tabs_style_reload();
+}
+
+/* "changed::tabs_style" (Preferences > Display) */
+static void on_tabs_style_changed(FmAppConfig *cfg, FmMainWin *win)
+{
+    tabs_style_reload();
 }
 
 /* "changed::menubar_style" (Preferences > Display) */
@@ -1842,9 +1910,9 @@ static void fm_main_win_init(FmMainWin *win)
     gtk_tool_item_set_expand(toolitem, TRUE);
     gtk_toolbar_insert(win->toolbar, toolitem, gtk_toolbar_get_n_items(win->toolbar) - 1);
 
-    /* icon size buttons S / M / XL between the location bar and the Go button */
+    /* icon size buttons S / M / L / H between the location bar and the Go button */
     {
-        static const char* const labels[] = { "S", "M", "XL", "XXL" };
+        static const char* const labels[] = { "S", "M", "L", "H" };
         GtkToolItem** buttons = g_new0(GtkToolItem*, 4);
         GSList* group = NULL;
         guint i;
@@ -1865,7 +1933,7 @@ static void fm_main_win_init(FmMainWin *win)
             }
             gtk_tool_item_set_tooltip_text(btn, i == 0 ? _("Small icons") :
                                                 i == 1 ? _("Medium icons") :
-                                                i == 2 ? _("Extra large icons") :
+                                                i == 2 ? _("Large icons") :
                                                          _("Huge icons"));
             g_object_set_data(G_OBJECT(btn), "fm-zoom-level", GUINT_TO_POINTER(i));
             g_signal_connect(btn, "clicked", G_CALLBACK(on_zoom_button_clicked), win);
@@ -1888,6 +1956,10 @@ static void fm_main_win_init(FmMainWin *win)
     gtk_notebook_set_scrollable(win->notebook, TRUE);
     gtk_container_set_border_width(GTK_CONTAINER(win->notebook), 0);
     gtk_notebook_set_show_border(win->notebook, FALSE);
+#if GTK_CHECK_VERSION(3, 0, 0)
+    tabs_style_init(win);
+    g_signal_connect(app_config, "changed::tabs_style", G_CALLBACK(on_tabs_style_changed), win);
+#endif
     _do_settings_hack(); /* do it after GtkNotebook initialized */
 
     /* We need to use connect_after here.
@@ -1982,6 +2054,7 @@ static void fm_main_win_destroy(GtkObject *object)
         g_signal_handlers_disconnect_by_func(app_config, on_statusbar_style_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_menubar_style_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_toolbar_style_changed, win);
+        g_signal_handlers_disconnect_by_func(app_config, on_tabs_style_changed, win);
 #endif
         g_signal_handlers_disconnect_by_func(app_config, on_always_show_tabs_changed, win);
 

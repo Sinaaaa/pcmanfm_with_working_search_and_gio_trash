@@ -840,6 +840,8 @@ extern gboolean fm_startup_veil; /* app-config.c */
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern char* fm_menubar_font;
+extern char* fm_tabs_font;
+extern gint fm_tab_height;
 extern char* fm_location_font;
 extern gint fm_toolbar_icon_size;
 extern gint fm_statusbar_height;
@@ -897,7 +899,7 @@ static void init_startup_veil_row(GtkBuilder* builder)
     gtk_widget_show(btn);
 }
 
-/* ---- status bar font / height and the icon sizes of the S/M/XL/XXL buttons ---- */
+/* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
 
 /* system font at 9 pt: what the status bar uses while no font is set */
 static char* status_font_default_name(void)
@@ -1016,6 +1018,41 @@ static void on_location_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
     fm_config_emit_changed(fm_config, "toolbar_style");
 }
 
+/* tab labels: the theme's font while none is chosen */
+static void on_tabs_font_set(GtkFontButton* btn, GtkWidget* reset_btn)
+{
+    char* font = gtk_font_chooser_get_font(GTK_FONT_CHOOSER(btn));
+
+    g_free(fm_tabs_font);
+    fm_tabs_font = (font && *font) ? g_strdup(font) : NULL;
+    g_free(font);
+    gtk_widget_set_sensitive(reset_btn, fm_tabs_font != NULL);
+    fm_config_emit_changed(fm_config, "tabs_style");
+}
+
+static void on_tabs_font_reset(GtkButton* reset_btn, GtkFontButton* btn)
+{
+    char* def = menu_font_default_name();
+
+    g_free(fm_tabs_font);
+    fm_tabs_font = NULL;
+    if (def)
+    {
+        g_signal_handlers_block_by_func(btn, on_tabs_font_set, reset_btn);
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_signal_handlers_unblock_by_func(btn, on_tabs_font_set, reset_btn);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "tabs_style");
+}
+
+static void on_tab_height_set(GtkSpinButton* spin, gpointer unused)
+{
+    fm_tab_height = gtk_spin_button_get_value_as_int(spin);
+    fm_config_emit_changed(fm_config, "tabs_style");
+}
+
 static void on_toolbar_icon_size_set(GtkSpinButton* spin, gpointer unused)
 {
     fm_toolbar_icon_size = gtk_spin_button_get_value_as_int(spin);
@@ -1032,7 +1069,7 @@ static void init_status_and_zoom_rows(GtkBuilder* builder)
 {
     GObject* anchor = gtk_builder_get_object(builder, "si_unit"); /* a Display tab option */
     GtkWidget *box = NULL, *w, *row, *label, *btn, *reset;
-    static const char* const names[4] = { "S", "M", "XL", "XXL" };
+    static const char* const names[4] = { "S", "M", "L", "H" };
     char* def;
     int i;
 
@@ -1144,7 +1181,49 @@ static void init_status_and_zoom_rows(GtkBuilder* builder)
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);
 
-    /* size of the toolbar icons (new tab, back, up, go, ...) and of the S/M/XL/XXL buttons */
+    /* font of the tab labels */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("_Tab label font:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_font_button_new();
+    gtk_font_button_set_title(GTK_FONT_BUTTON(btn), _("Font of the tab labels"));
+    gtk_font_button_set_use_font(GTK_FONT_BUTTON(btn), TRUE);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use the system font"));
+    if (fm_tabs_font && fm_tabs_font[0])
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), fm_tabs_font);
+    else if ((def = menu_font_default_name()))
+    {
+        gtk_font_chooser_set_font(GTK_FONT_CHOOSER(btn), def);
+        g_free(def);
+    }
+    gtk_widget_set_sensitive(reset, fm_tabs_font && fm_tabs_font[0]);
+    g_signal_connect(btn, "font-set", G_CALLBACK(on_tabs_font_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_tabs_font_reset), btn);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* height of the tabs */
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Tab _height (px):"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    btn = gtk_spin_button_new_with_range(0, 100, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(btn), fm_tab_height);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    gtk_widget_set_tooltip_text(btn, _("0: the height of the theme"));
+    g_signal_connect(btn, "value-changed", G_CALLBACK(on_tab_height_set), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+
+    /* size of the toolbar icons (new tab, back, up, go, ...) and of the S/M/L/H buttons */
     row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     label = gtk_label_new_with_mnemonic(_("_Toolbar icon size (px):"));
     gtk_widget_set_halign(label, GTK_ALIGN_START);
