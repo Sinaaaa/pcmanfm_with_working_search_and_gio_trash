@@ -30,6 +30,9 @@
  * view invisible until it has settled, see the startup veil in tab-page.c */
 gboolean fm_startup_veil = TRUE;
 gint fm_startup_veil_settle_ms = 10; /* quiet time before the veiled view is shown, ms */
+gboolean fm_folder_veil = TRUE;          /* hide + fade in the view on every folder change / reload */
+gint fm_folder_veil_settle_ms = 10;
+gint fm_folder_veil_ms = 300;
 gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = show it at once */
 
 /* Preferences > Display: icon pixel sizes of the S / M / XL / XXL buttons,
@@ -535,6 +538,9 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_startup_veil = TRUE;
     fm_startup_veil_ms = 300;
     fm_startup_veil_settle_ms = 10;
+    fm_folder_veil = TRUE;
+    fm_folder_veil_ms = 300;
+    fm_folder_veil_settle_ms = 10;
     fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
     g_free(fm_statusbar_font);
     fm_statusbar_font = NULL;
@@ -747,6 +753,11 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_startup_veil_ms = CLAMP(fm_startup_veil_ms, 0, 2000);
     fm_key_file_get_int(kf, "ui", "startup_veil_settle_ms", &fm_startup_veil_settle_ms);
     fm_startup_veil_settle_ms = CLAMP(fm_startup_veil_settle_ms, 0, 2000);
+    fm_key_file_get_bool(kf, "ui", "folder_veil", &fm_folder_veil);
+    fm_key_file_get_int(kf, "ui", "folder_veil_ms", &fm_folder_veil_ms);
+    fm_folder_veil_ms = CLAMP(fm_folder_veil_ms, 0, 2000);
+    fm_key_file_get_int(kf, "ui", "folder_veil_settle_ms", &fm_folder_veil_settle_ms);
+    fm_folder_veil_settle_ms = CLAMP(fm_folder_veil_settle_ms, 0, 2000);
     {
         static const char* const zkeys[4] = { "icon_size_s", "icon_size_m", "icon_size_xl", "icon_size_xxl" };
         char* sf;
@@ -1295,6 +1306,8 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
             g_string_append(buf, "maximized=1\n");
         g_string_append_printf(buf, "splitter_pos=%d\n", cfg->splitter_pos);
         g_string_append_printf(buf, "startup_veil=%d\nstartup_veil_ms=%d\nstartup_veil_settle_ms=%d\n", fm_startup_veil, fm_startup_veil_ms, fm_startup_veil_settle_ms);
+        g_string_append_printf(buf, "folder_veil=%d\nfolder_veil_ms=%d\nfolder_veil_settle_ms=%d\n",
+                               fm_folder_veil, fm_folder_veil_ms, fm_folder_veil_settle_ms);
         g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",
                                fm_zoom_sizes[0], fm_zoom_sizes[1], fm_zoom_sizes[2], fm_zoom_sizes[3]);
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);

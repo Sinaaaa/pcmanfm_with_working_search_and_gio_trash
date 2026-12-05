@@ -1636,33 +1636,76 @@ static gboolean fm_tab_page_path_filter(FmFileInfo *file, gpointer user_data)
 }
 #endif
 
-/* ---- startup veil ----
+/* ---- startup veil and folder veil ----
  *
- * On a slow machine the very first folder view is shown, rebuilt (per-folder
- * view mode / icon size are applied after it was created) and shown again,
- * which is visible as icons > nothing > icons. The file view of the first tab
- * of the process is therefore kept invisible (opacity 0, so it is still
- * laid out and drawn, just not seen) until a moment after its folder has
- * finished loading, or at the latest after VEIL_TIMEOUT_MS. GTK draws widget
- * opacity itself: no compositor is needed. Later tabs are not veiled. */
+ * Showing a folder is not one step: the view is shown, rebuilt (per-folder
+ * view mode / icon size are applied after it was created), scrolled and shown
+ * again, which is visible as icons > nothing > icons. So the file view is kept
+ * invisible (opacity 0, so it is still laid out and drawn, just not seen)
+ * until a moment after its folder has finished loading, and then faded in.
+ * GTK draws widget opacity itself: no compositor is needed.
+ *
+ * There are two kinds, with their own settings:
+ *  - the startup veil: the first tab of the process / of every new window,
+ *  - the folder veil: every folder change and every reload of a tab.
+ * The folder veil is not used for incremental folders (search://): their rows
+ * arrive over time and are meant to be seen right away.
+ *
+ * A folder can take many seconds to load. The veil is not lifted by a timeout
+ * while the folder is still loading (a non-incremental folder shows an empty
+ * view meanwhile anyway); only after VEIL_MAX_LOAD_MS, in case no
+ * "finish-loading" ever comes. A new navigation or reload starts the veil over. */
 extern gboolean fm_startup_veil; /* app-config.c */
-extern gint fm_startup_veil_ms;   /* app-config.c: fade-in time, 0 = none */
-extern gint fm_startup_veil_settle_ms; /* app-config.c: quiet time before the fade starts */
+extern gint fm_startup_veil_ms;   /* fade-in time, 0 = none */
+extern gint fm_startup_veil_settle_ms; /* quiet time before the fade starts */
+extern gboolean fm_folder_veil;
+extern gint fm_folder_veil_ms;
+extern gint fm_folder_veil_settle_ms;
 
 #if GTK_CHECK_VERSION(3, 8, 0)
-#define VEIL_KEY        "fm-startup-veil"
-#define VEIL_LOADED_KEY "fm-veil-loaded"    /* the folder has finished loading once */
+#define VEIL_KEY        "fm-startup-veil"   /* a veil is active (set while hidden, until the fade starts) */
+#define VEIL_NAV_KEY    "fm-veil-nav"       /* it is a folder veil: use the folder settings */
+#define VEIL_START_KEY  "fm-veil-start"     /* when it began, in ms of monotonic time (wrapping) */
+#define VEIL_LOADED_KEY "fm-veil-loaded"    /* the folder has finished loading */
 #define VEIL_LIFT_ID    "fm-veil-lift-id"   /* the pending (debounced) lift */
+#define VEIL_TIMEOUT_ID "fm-veil-timeout-id"
+#define VEIL_FADE_ID    "fm-veil-fade-id"
 #define VEIL_FADE_KEY   "fm-veil-fade-step"
-#define VEIL_TIMEOUT_MS 2000  /* never keep the view hidden longer than this */
+#define VEIL_SA_KEY     "fm-veil-size-allocate"
+#define VEIL_MIN_MS      2000   /* never lift by timeout before this ... */
+#define VEIL_MAX_LOAD_MS 60000  /* ... and not while the folder is loading, but never wait longer than this */
+#define VEIL_POLL_MS     250
 #define VEIL_FADE_STEP_MS 16
+
+static gint veil_fade_ms(FmTabPage* page)
+{
+    return g_object_get_data(G_OBJECT(page), VEIL_NAV_KEY) ? fm_folder_veil_ms : fm_startup_veil_ms;
+}
+
+static gint veil_settle_ms(FmTabPage* page)
+{
+    return g_object_get_data(G_OBJECT(page), VEIL_NAV_KEY) ? fm_folder_veil_settle_ms : fm_startup_veil_settle_ms;
+}
+
+/* remove a pending timeout source that was stored under @key and drop its reference */
+static void veil_clear_source(FmTabPage* page, const char* key)
+{
+    guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), key));
+
+    if (id)
+    {
+        g_object_set_data(G_OBJECT(page), key, NULL);
+        g_source_remove(id);
+        g_object_unref(page); /* the reference the source held */
+    }
+}
 
 /* fade the view in: smoothstep from 0 to 1 */
 static gboolean veil_fade_cb(gpointer data)
 {
     FmTabPage* page = FM_TAB_PAGE(data);
     guint step = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), VEIL_FADE_KEY)) + 1;
-    gint fade_ms = MAX(fm_startup_veil_ms, 1);
+    gint fade_ms = MAX(veil_fade_ms(page), 1);
     gboolean more = (gint)(step * VEIL_FADE_STEP_MS) < fade_ms;
 
     g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, GUINT_TO_POINTER(step));
@@ -1674,8 +1717,32 @@ static gboolean veil_fade_cb(gpointer data)
     }
     if (more)
         return TRUE;
+    g_object_set_data(G_OBJECT(page), VEIL_FADE_ID, NULL);
     g_object_unref(page); /* the reference taken when the fade was started */
     return FALSE;
+}
+
+/* the view may be shown: start the fade-in. The caller has already cleared the
+ * source it is running from. */
+static void veil_do_lift(FmTabPage* page)
+{
+    if (!g_object_get_data(G_OBJECT(page), VEIL_KEY))
+        return;
+    g_object_set_data(G_OBJECT(page), VEIL_KEY, NULL);
+    veil_clear_source(page, VEIL_TIMEOUT_ID);
+    veil_clear_source(page, VEIL_LIFT_ID);
+    veil_clear_source(page, VEIL_FADE_ID);
+    g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, NULL);
+    if (!page->views)
+        return;
+    if (veil_fade_ms(page) <= 0) /* no fade: show it at once */
+        gtk_widget_set_opacity(GTK_WIDGET(page->views), 1.0);
+    else
+    {
+        guint id = g_timeout_add(VEIL_FADE_STEP_MS, veil_fade_cb, g_object_ref(page));
+
+        g_object_set_data(G_OBJECT(page), VEIL_FADE_ID, GUINT_TO_POINTER(id));
+    }
 }
 
 static gboolean veil_lift_cb(gpointer data)
@@ -1683,23 +1750,72 @@ static gboolean veil_lift_cb(gpointer data)
     FmTabPage* page = FM_TAB_PAGE(data);
 
     g_object_set_data(G_OBJECT(page), VEIL_LIFT_ID, NULL);
-    if (g_object_get_data(G_OBJECT(page), VEIL_KEY))
-    {
-        g_object_set_data(G_OBJECT(page), VEIL_KEY, NULL);
-        g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, NULL);
-        if (page->views)
-        {
-            if (fm_startup_veil_ms <= 0) /* no fade: show it at once */
-                gtk_widget_set_opacity(GTK_WIDGET(page->views), 1.0);
-            else
-                g_timeout_add(VEIL_FADE_STEP_MS, veil_fade_cb, g_object_ref(page));
-        }
-    }
+    veil_do_lift(page);
     g_object_unref(page); /* the reference taken when it was scheduled */
     return FALSE;
 }
 
+/* safety net, polled: lifts the veil if the folder never reports that it is
+ * loaded, but waits for a folder that is still loading */
+static gboolean veil_timeout_cb(gpointer data)
+{
+    FmTabPage* page = FM_TAB_PAGE(data);
+
+    if (g_object_get_data(G_OBJECT(page), VEIL_KEY))
+    {
+        guint now = (guint)(g_get_monotonic_time() / 1000);
+        guint elapsed = now - GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), VEIL_START_KEY));
+        gboolean loading = page->folder && !fm_folder_is_loaded(page->folder);
+
+        if (elapsed < VEIL_MIN_MS || (loading && elapsed < VEIL_MAX_LOAD_MS))
+            return TRUE;
+        g_object_set_data(G_OBJECT(page), VEIL_TIMEOUT_ID, NULL);
+        veil_do_lift(page);
+    }
+    else
+        g_object_set_data(G_OBJECT(page), VEIL_TIMEOUT_ID, NULL);
+    g_object_unref(page); /* the reference taken when it was started */
+    return FALSE;
+}
+
 static void veil_on_size_allocate(GtkWidget* w, GdkRectangle* alloc, FmTabPage* page);
+
+/* hide the view and start waiting for the folder; starts over if a veil is active */
+static void veil_begin(FmTabPage* page, gboolean folder_veil)
+{
+    guint id;
+
+    if (!page->views)
+        return;
+    veil_clear_source(page, VEIL_TIMEOUT_ID);
+    veil_clear_source(page, VEIL_LIFT_ID);
+    veil_clear_source(page, VEIL_FADE_ID);
+    g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, NULL);
+    g_object_set_data(G_OBJECT(page), VEIL_KEY, GINT_TO_POINTER(1));
+    g_object_set_data(G_OBJECT(page), VEIL_NAV_KEY, folder_veil ? GINT_TO_POINTER(1) : NULL);
+    g_object_set_data(G_OBJECT(page), VEIL_LOADED_KEY, NULL);
+    g_object_set_data(G_OBJECT(page), VEIL_START_KEY, GUINT_TO_POINTER((guint)(g_get_monotonic_time() / 1000)));
+    gtk_widget_set_opacity(GTK_WIDGET(page->views), 0.0);
+    if (!g_object_get_data(G_OBJECT(page), VEIL_SA_KEY))
+    {
+        g_object_set_data(G_OBJECT(page), VEIL_SA_KEY, GINT_TO_POINTER(1));
+        g_signal_connect(page->views, "size-allocate", G_CALLBACK(veil_on_size_allocate), page);
+    }
+    id = g_timeout_add(VEIL_POLL_MS, veil_timeout_cb, g_object_ref(page));
+    g_object_set_data(G_OBJECT(page), VEIL_TIMEOUT_ID, GUINT_TO_POINTER(id));
+}
+
+/* show the view at once and forget about any veil or fade */
+static void veil_cancel(FmTabPage* page)
+{
+    veil_clear_source(page, VEIL_TIMEOUT_ID);
+    veil_clear_source(page, VEIL_LIFT_ID);
+    veil_clear_source(page, VEIL_FADE_ID);
+    g_object_set_data(G_OBJECT(page), VEIL_KEY, NULL);
+    g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, NULL);
+    if (page->views)
+        gtk_widget_set_opacity(GTK_WIDGET(page->views), 1.0);
+}
 
 static gboolean veil_next = FALSE; /* the next page created is the first tab of a new window */
 
@@ -1718,10 +1834,23 @@ static void veil_apply(FmTabPage* page)
         return;
     used = TRUE;
     veil_next = FALSE;
-    g_object_set_data(G_OBJECT(page), VEIL_KEY, GINT_TO_POINTER(1));
-    gtk_widget_set_opacity(GTK_WIDGET(page->views), 0.0);
-    g_signal_connect(page->views, "size-allocate", G_CALLBACK(veil_on_size_allocate), page);
-    g_timeout_add(VEIL_TIMEOUT_MS, veil_lift_cb, g_object_ref(page)); /* safety net */
+    veil_begin(page, FALSE);
+}
+
+/* a folder is going to be loaded (a new folder, or a reload): hide the view until it is ready */
+static void veil_folder_start(FmTabPage* page, gboolean incremental)
+{
+    if (incremental)
+    {
+        veil_cancel(page); /* search results are meant to be seen as they come in */
+        return;
+    }
+    if (!fm_folder_veil)
+        return;
+    if (g_object_get_data(G_OBJECT(page), VEIL_KEY) &&
+        !g_object_get_data(G_OBJECT(page), VEIL_LOADED_KEY))
+        return; /* a veil is already waiting for this load (e.g. the startup veil) */
+    veil_begin(page, TRUE);
 }
 
 /* (re)start the countdown to showing the view; every rebuild or resize that
@@ -1732,13 +1861,8 @@ static void veil_restart(FmTabPage* page)
 
     if (!g_object_get_data(G_OBJECT(page), VEIL_KEY))
         return;
-    id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), VEIL_LIFT_ID));
-    if (id)
-    {
-        g_source_remove(id);
-        g_object_unref(page); /* the reference of the countdown that was stopped */
-    }
-    id = g_timeout_add(MAX(fm_startup_veil_settle_ms, 0), veil_lift_cb, g_object_ref(page));
+    veil_clear_source(page, VEIL_LIFT_ID);
+    id = g_timeout_add(MAX(veil_settle_ms(page), 0), veil_lift_cb, g_object_ref(page));
     g_object_set_data(G_OBJECT(page), VEIL_LIFT_ID, GUINT_TO_POINTER(id));
 }
 
@@ -1765,6 +1889,7 @@ static void veil_on_size_allocate(GtkWidget* w, GdkRectangle* alloc, FmTabPage* 
 #else
 void fm_tab_page_veil_next(void) { }
 static void veil_apply(FmTabPage* page) { }
+static void veil_folder_start(FmTabPage* page, gboolean incremental) { }
 static void veil_schedule_lift(FmTabPage* page) { }
 static void veil_touch(FmTabPage* page) { }
 #endif
@@ -1775,6 +1900,13 @@ static void on_folder_start_loading(FmFolder* folder, FmTabPage* page)
     /* g_debug("start-loading"); */
     /* FIXME: this should be set on toplevel parent */
     _tab_set_busy_cursor(page);
+
+    /* hide the view until the folder is loaded and settled (new folder or reload) */
+#if FM_CHECK_VERSION(1, 0, 2)
+    veil_folder_start(page, fm_folder_is_incremental(folder));
+#else
+    veil_folder_start(page, FALSE);
+#endif
 
 #if FM_CHECK_VERSION(1, 0, 2)
     if(fm_folder_is_incremental(folder))
