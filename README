@@ -12,8 +12,7 @@ sudo make install
 General fixes:
 
 Fixed file icons flickering when opening exorbitatnly large folders with thousands of files in them. 
-This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting an actual headache
-from the strobing folder view. (or worse if you have some forms of epilepsy)
+This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting an actual headache from the strobing folder view. (or worse if you have some forms of epilepsy)
 Also added a new option to fight startup flickering, this is in preferences>advanced. This adds a fade in animation
 to the libfm file view & it has an animation length setting to go with it. I found this to be really effective,
 in my use if this is on, then no strobic flickering occurs anymore. (default is off for better startup performance, but I'm actually
