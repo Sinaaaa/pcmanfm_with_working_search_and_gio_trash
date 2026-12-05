@@ -14,9 +14,15 @@ General fixes:
 Fixed file icons flickering when opening exorbitatnly large folders with thousands of files in them. 
 This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting an actual headache from the strobing folder view.
 (or worse if you have some forms of epilepsy)
-Also added a new option to fight startup flickering, this is in preferences>advanced. This adds a fade in animation
-to the libfm file view & it has an animation length setting & a debunce timer that delays the animation a bit waiting for potential view rebuilds. 
-This is also now the default, because I find it looks quite cool & unintrusive.  
+
+Also added two new options to fight startup & file view change flickering in other non thumbnailer related
+contexts, this is in preferences>advanced. These add a fade in animation to the libfm file view & 
+there are animation length settings & debunce timers that delay the animation a bit waiting for potential view rebuilds. 
+These are also now the default, but the debounce for regular size post startup is set to 0. 
+(if flickering actually starts happening in regular use after startup, that 0 value is the first thing to look at)
+I swear I hate the fancy animations & they ONLY serve to stop pcmanfm to do flicker like something that's broken. 
+I apologize for adding them, lol. (even though it's pretty cool) 
+
 
 Trashing is now using gio-trash. The advantage of this is that it actually works with BTRFS.
 
