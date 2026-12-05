@@ -838,6 +838,7 @@ static void on_side_width_set(GtkSpinButton* spin, gpointer unused)
 
 extern gboolean fm_startup_veil; /* app-config.c */
 extern gint fm_startup_veil_ms;   /* app-config.c */
+extern gint fm_startup_veil_settle_ms; /* app-config.c */
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern char* fm_menubar_font;
@@ -876,6 +877,11 @@ static void on_startup_veil_ms_set(GtkSpinButton* spin, gpointer unused)
     fm_startup_veil_ms = gtk_spin_button_get_value_as_int(spin);
 }
 
+static void on_startup_veil_settle_set(GtkSpinButton* spin, gpointer unused)
+{
+    fm_startup_veil_settle_ms = gtk_spin_button_get_value_as_int(spin);
+}
+
 /* "Startup flicker mitigating animation" check box and its speed at the end of the Advanced tab */
 static void init_startup_veil_row(GtkBuilder* builder)
 {
@@ -912,6 +918,19 @@ static void init_startup_veil_row(GtkBuilder* builder)
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_startup_veil_ms);
     gtk_widget_set_tooltip_text(spin, _("How long the fade-in takes, in milliseconds. 0 shows the view at once."));
     g_signal_connect(spin, "value-changed", G_CALLBACK(on_startup_veil_ms_set), NULL);
+    gtk_box_pack_start(GTK_BOX(speed), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(speed), spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(speed), gtk_label_new(_("ms")), FALSE, FALSE, 0);
+
+    label = gtk_label_new(_("Settle:"));
+    gtk_widget_set_margin_left(label, 6);
+    spin = gtk_spin_button_new_with_range(0, 2000, 10);
+    gtk_entry_set_width_chars(GTK_ENTRY(spin), 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_startup_veil_settle_ms);
+    gtk_widget_set_tooltip_text(spin, _("How long the view must stay unchanged (no rebuild, no resize) "
+                                        "before the fade-in starts, in milliseconds. Longer is safer "
+                                        "against flicker, shorter shows the view sooner."));
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_startup_veil_settle_set), NULL);
     gtk_box_pack_start(GTK_BOX(speed), label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(speed), spin, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(speed), gtk_label_new(_("ms")), FALSE, FALSE, 0);

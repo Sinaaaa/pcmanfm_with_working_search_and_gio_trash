@@ -1628,13 +1628,13 @@ static gboolean fm_tab_page_path_filter(FmFileInfo *file, gpointer user_data)
  * opacity itself: no compositor is needed. Later tabs are not veiled. */
 extern gboolean fm_startup_veil; /* app-config.c */
 extern gint fm_startup_veil_ms;   /* app-config.c: fade-in time, 0 = none */
+extern gint fm_startup_veil_settle_ms; /* app-config.c: quiet time before the fade starts */
 
 #if GTK_CHECK_VERSION(3, 8, 0)
 #define VEIL_KEY        "fm-startup-veil"
 #define VEIL_LOADED_KEY "fm-veil-loaded"    /* the folder has finished loading once */
 #define VEIL_LIFT_ID    "fm-veil-lift-id"   /* the pending (debounced) lift */
 #define VEIL_FADE_KEY   "fm-veil-fade-step"
-#define VEIL_SETTLE_MS  150   /* quiet time (no rebuild, no resize) needed before the view is shown */
 #define VEIL_TIMEOUT_MS 2000  /* never keep the view hidden longer than this */
 #define VEIL_FADE_STEP_MS 16
 
@@ -1719,7 +1719,7 @@ static void veil_restart(FmTabPage* page)
         g_source_remove(id);
         g_object_unref(page); /* the reference of the countdown that was stopped */
     }
-    id = g_timeout_add(VEIL_SETTLE_MS, veil_lift_cb, g_object_ref(page));
+    id = g_timeout_add(MAX(fm_startup_veil_settle_ms, 0), veil_lift_cb, g_object_ref(page));
     g_object_set_data(G_OBJECT(page), VEIL_LIFT_ID, GUINT_TO_POINTER(id));
 }
 
