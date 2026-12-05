@@ -15,9 +15,8 @@ Fixed file icons flickering when opening exorbitatnly large folders with thousan
 This fix is a tradeoff, cached thumbnails will not always show as quickly as before, but it beats getting an actual headache from the strobing folder view.
 (or worse if you have some forms of epilepsy)
 Also added a new option to fight startup flickering, this is in preferences>advanced. This adds a fade in animation
-to the libfm file view & it has an animation length setting to go with it. I found this to be really effective,
-in my use if this is on, then no strobic flickering occurs anymore. (default is off for better startup performance, but I'm actually
-using this on my main PC)
+to the libfm file view & it has an animation length setting & a debunce timer that delays the animation a bit waiting for potential view rebuilds. 
+This is also now the default, because I find it looks quite cool & unintrusive.  
 
 Trashing is now using gio-trash. The advantage of this is that it actually works with BTRFS.
 
@@ -50,7 +49,7 @@ but considering how bad it is to move/copy the wrong file by accident, I left th
 
 Opinionated changes:
 
-In the end -despite what I planned to do- ended up making pcmanfm very customizable. In preferences>display you can change nearly all fonts & font sizes for the various ui elmenets that display 
+In the end -despite what I originally planned to do- ended up making pcmanfm very customizable. In preferences>display you can change nearly all fonts & font sizes for the various ui elmenets that display 
 text at all. Some of them inherit from another's setting & I'm too lazy to list it all here, it's easy to figure out anyway. 
 Also you can make the fluff around the file view VERY compact. There are some settings that are 0 by default & setting it to 1 will snap it to font size & then raising it large enough will move them beyond actual font size.
 
