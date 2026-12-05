@@ -1600,6 +1600,62 @@ static void shrink_statusbar_now(FmMainWin *win)
 }
 #endif
 
+#if GTK_CHECK_VERSION(3, 0, 0)
+/* ---- no change of colors when the window loses the focus ----
+ *
+ * GTK3 puts an unfocused window (and everything in it) into the "backdrop"
+ * state, and themes dim the colors of labels, icons, headers, ... in that state.
+ * Two measures keep the normal look:
+ *  - the flag is taken away again whenever GTK has set it on a file manager
+ *    window (works with any theme), and
+ *  - the theme's named "unfocused" colors (Adwaita and the themes derived from
+ *    it) are redefined as the normal ones. */
+static void keep_active_look(GtkWidget *w)
+{
+    if (gtk_widget_get_state_flags(w) & GTK_STATE_FLAG_BACKDROP)
+        gtk_widget_unset_state_flags(w, GTK_STATE_FLAG_BACKDROP);
+}
+
+static gboolean on_win_state_keep_look(GtkWidget *w, GdkEventWindowState *evt, gpointer data)
+{
+    keep_active_look(w); /* connected after the class handler, which sets the flag */
+    return FALSE;
+}
+
+static void on_win_active_keep_look(GObject *obj, GParamSpec *pspec, gpointer data)
+{
+    keep_active_look(GTK_WIDGET(obj));
+}
+
+static void keep_active_look_setup(FmMainWin *win)
+{
+    static gboolean css_done = FALSE;
+
+    if (!css_done)
+    {
+        GtkCssProvider *provider = gtk_css_provider_new();
+        GdkScreen *screen = gdk_screen_get_default();
+        const char *css =
+            "@define-color theme_unfocused_fg_color @theme_fg_color;"
+            "@define-color theme_unfocused_text_color @theme_text_color;"
+            "@define-color theme_unfocused_bg_color @theme_bg_color;"
+            "@define-color theme_unfocused_base_color @theme_base_color;"
+            "@define-color theme_unfocused_selected_bg_color @theme_selected_bg_color;"
+            "@define-color theme_unfocused_selected_fg_color @theme_selected_fg_color;"
+            "@define-color unfocused_borders @borders;"
+            "@define-color unfocused_insensitive_color @insensitive_color;";
+
+        css_done = TRUE;
+        if (screen && gtk_css_provider_load_from_data(provider, css, -1, NULL))
+            gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(provider),
+                                                      GTK_STYLE_PROVIDER_PRIORITY_USER);
+        g_object_unref(provider);
+    }
+    g_signal_connect_after(win, "window-state-event", G_CALLBACK(on_win_state_keep_look), NULL);
+    g_signal_connect_after(win, "notify::is-active", G_CALLBACK(on_win_active_keep_look), NULL);
+}
+#endif
+
 static void fm_main_win_init(FmMainWin *win)
 {
     GtkBox *vbox;
@@ -1624,6 +1680,9 @@ static void fm_main_win_init(FmMainWin *win)
 
     pcmanfm_ref();
     all_wins = g_slist_prepend(all_wins, win);
+#if GTK_CHECK_VERSION(3, 0, 0)
+    keep_active_look_setup(win);
+#endif
 
     /* every window should have its own window group.
      * So model dialogs opened for the window does not lockup
