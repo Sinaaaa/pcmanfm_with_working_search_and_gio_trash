@@ -102,6 +102,7 @@ static char* format_status_text(FmTabPage* page);
 static guint zoom_global_get(FmStandardViewMode mode);
 static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode);
 static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size);
+static void zoom_set_model(FmTabPage* page, FmFolderView* fv, FmFolderModel* model);
 static void name_trunc_update(FmTabPage* page); /* shortened names at zoom level S */
 static void view_labels_update(FmTabPage* page); /* font + shortened names of the file view labels */
 static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page);
@@ -1687,8 +1688,7 @@ static void on_folder_start_loading(FmFolder* folder, FmTabPage* page)
             fm_folder_model_add_filter(model, fm_tab_page_path_filter, page);
             fm_folder_model_apply_filters(model);
         }
-        view_labels_update(page);
-        fm_folder_view_set_model(fv, model);
+        zoom_set_model(page, fv, model); /* created with the wanted icon size; also updates the labels */
         fm_folder_model_set_sort(model, page->sort_by, page->sort_type);
         g_object_unref(model);
     }
@@ -2923,6 +2923,35 @@ static void zoom_set_model(FmTabPage* page, FmFolderView* fv, FmFolderModel* mod
         fm_folder_model_set_icon_size(model, desired);
 }
 
+/* Set the view mode with the wanted icon size already in the global config, so
+ * that the view is built with it and no rebuild is needed afterwards. */
+static void zoom_set_mode(FmTabPage* page, FmStandardViewMode mode)
+{
+    FmStandardView* sv = FM_STANDARD_VIEW(page->folder_view);
+    guint want, saved;
+    gboolean prime;
+
+    if (fm_standard_view_get_mode(sv) == mode) /* nothing is rebuilt: leave the bookkeeping alone */
+        return;
+    want = zoom_desired(page, mode);
+    saved = zoom_global_get(mode);
+    prime = want != 0 && want != saved;
+    if (prime)
+        zoom_global_set(mode, want);
+    fm_standard_view_set_mode(sv, mode);
+    if (prime)
+        zoom_global_set(mode, saved);
+    if (want != 0)
+    {
+        FmFolderModel* model = fm_folder_view_get_model(page->folder_view);
+
+        if (model)
+            fm_folder_model_set_icon_size(model, want);
+        g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(want));
+        g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)mode + 1));
+    }
+}
+
 static gboolean update_scroll(gpointer data)
 {
     FmTabPage* page = data;
@@ -3412,9 +3441,23 @@ static void fm_tab_page_init(FmTabPage *page)
     page->view_mode = app_config->view_mode;
 
     /* handlers below will be used when FmMainWin detects new page added */
-    folder_view = (FmFolderView*)fm_standard_view_new(app_config->view_mode,
-                                                      update_files_popup,
-                                                      open_folder_func);
+    {
+        /* build the first view with the icon size it will be shown with, see zoom_set_mode() */
+        FmStandardViewMode m = app_config->view_mode;
+        guint want = zoom_desired(page, m), saved = zoom_global_get(m);
+        gboolean prime = want != 0 && want != saved;
+
+        if (prime)
+            zoom_global_set(m, want);
+        folder_view = (FmFolderView*)fm_standard_view_new(m, update_files_popup, open_folder_func);
+        if (prime)
+            zoom_global_set(m, saved);
+        if (want != 0)
+        {
+            g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(want));
+            g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)m + 1));
+        }
+    }
     /* FIXME: it is inefficient to set view mode to default one then change
        it per-folder but it will be default in most cases but might it be
        even more inefficient to add an object property for the mode and set
@@ -3586,7 +3629,10 @@ static void fm_tab_page_chdir_without_history(FmTabPage* page, FmPath* path)
     }
 
     /* change view and sort modes according to new path */
-    fm_standard_view_set_mode(FM_STANDARD_VIEW(page->folder_view), view_mode);
+    zoom_set_mode(page, view_mode);
+    /* correct the icon size now, in this main loop iteration, not 50 ms later in
+       update_scroll(): no frame with the wrong size is painted in between */
+    fm_tab_page_zoom_refresh(page);
 #if FM_CHECK_VERSION(1, 0, 2)
     /* update columns from config */
     if (columns)
