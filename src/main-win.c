@@ -3513,6 +3513,45 @@ static void set_zoom_level(FmMainWin* win, guint level)
     update_zoom_buttons(win);
 }
 
+/* Preferences > Display changed the size of a level: set it, and bring every
+ * view that currently shows that level (judged by the old sizes) to the new
+ * size right away, so there is no need to click the size button again. */
+void fm_main_win_set_zoom_level_size(int level, int new_size)
+{
+    GPtrArray* todo;
+    GSList* l;
+    guint i;
+
+    if (level < 0 || level > 3 || fm_zoom_sizes[level] == new_size)
+        return;
+    todo = g_ptr_array_new();
+    for (l = all_wins; l; l = l->next)
+    {
+        FmMainWin* win = (FmMainWin*)l->data;
+        gint n = gtk_notebook_get_n_pages(win->notebook);
+
+        while (n-- > 0)
+        {
+            FmTabPage* page = FM_TAB_PAGE(gtk_notebook_get_nth_page(win->notebook, n));
+            guint size = fm_tab_page_get_zoom_size(page);
+
+            if (size != 0 && zoom_level_for_size(size) == (guint)level)
+                g_ptr_array_add(todo, g_object_ref(page));
+        }
+    }
+    fm_zoom_sizes[level] = new_size;
+    for (i = 0; i < todo->len; i++)
+    {
+        FmTabPage* page = g_ptr_array_index(todo, i);
+
+        fm_tab_page_set_zoom_size(page, (guint)new_size);
+        g_object_unref(page);
+    }
+    g_ptr_array_free(todo, TRUE);
+    for (l = all_wins; l; l = l->next)
+        update_zoom_buttons((FmMainWin*)l->data);
+}
+
 static void on_zoom_button_clicked(GtkToolButton* btn, FmMainWin* win)
 {
     if (win->in_update)

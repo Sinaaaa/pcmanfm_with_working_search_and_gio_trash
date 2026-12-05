@@ -1059,10 +1059,12 @@ static void on_toolbar_icon_size_set(GtkSpinButton* spin, gpointer unused)
     fm_config_emit_changed(fm_config, "toolbar_style");
 }
 
-/* applies to the next click on a button (and to new windows) */
+extern void fm_main_win_set_zoom_level_size(int level, int new_size); /* main-win.c */
+
+/* sets the size of the level and updates the views that show it, right away */
 static void on_zoom_size_set(GtkSpinButton* spin, gpointer idx)
 {
-    fm_zoom_sizes[GPOINTER_TO_INT(idx)] = gtk_spin_button_get_value_as_int(spin);
+    fm_main_win_set_zoom_level_size(GPOINTER_TO_INT(idx), gtk_spin_button_get_value_as_int(spin));
 }
 
 static void init_status_and_zoom_rows(GtkBuilder* builder)
