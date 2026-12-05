@@ -1383,6 +1383,22 @@ static void on_folder_content_changed(FmFolder* folder, FmTabPage* page)
                   page->status_text[FM_STATUS_TEXT_NORMAL]);
 }
 
+/* "2,9 GiB" -> "2,9GiB": a copy of the size text without any white space (also no-break spaces) */
+static char* size_text_compact(const char* size_str)
+{
+    GString* out = g_string_new(NULL);
+    const char* p;
+
+    for (p = size_str; *p; p = g_utf8_next_char(p))
+    {
+        gunichar c = g_utf8_get_char(p);
+
+        if (!g_unichar_isspace(c))
+            g_string_append_unichar(out, c);
+    }
+    return g_string_free(out, FALSE);
+}
+
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page)
 {
     char* msg = page->status_text[FM_STATUS_TEXT_SELECTED_FILES];
@@ -1405,16 +1421,19 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
             {
                 /* Note to translators: this is the information (size, name, type)
                    about the selected file in the status bar */
-                g_string_printf(str, _("%s,%s,%s"),
-                            size_str ? size_str : "",
+                char* compact = size_text_compact(size_str);
+
+                g_string_printf(str, _("%s;%s;%s"),
+                            compact,
                             fm_file_info_get_disp_name(fi),
                             fm_file_info_get_desc(fi));
+                g_free(compact);
             }
             else
             {
                 /* Note to translators: this is the information (name, type)
                    about the selected file in the status bar */
-                g_string_printf(str, _("%s,%s"),
+                g_string_printf(str, _("%s;%s"),
                             fm_file_info_get_disp_name(fi),
                             fm_file_info_get_desc(fi));
             }
