@@ -28,9 +28,9 @@
 
 /* "Startup flicker mitigation" (Preferences > Advanced): keep the first file
  * view invisible until it has settled, see the startup veil in tab-page.c */
-gboolean fm_startup_veil = FALSE;
-gint fm_startup_veil_settle_ms = 500; /* quiet time before the veiled view is shown, ms */
-gint fm_startup_veil_ms = 50; /* fade-in time of the veiled view in ms; 0 = show it at once */
+gboolean fm_startup_veil = TRUE;
+gint fm_startup_veil_settle_ms = 10; /* quiet time before the veiled view is shown, ms */
+gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = show it at once */
 
 /* Preferences > Display: icon pixel sizes of the S / M / XL / XXL buttons,
  * font ("Family Style Size", NULL = system font at 9 pt) and height in
@@ -532,9 +532,9 @@ static void fm_app_config_init(FmAppConfig *cfg)
     cfg->desktop_section.desktop_fg.red = cfg->desktop_section.desktop_fg.green = cfg->desktop_section.desktop_fg.blue = 65535;
     cfg->win_width = 640;
     cfg->win_height = 480;
-    fm_startup_veil = FALSE;
-    fm_startup_veil_ms = 50;
-    fm_startup_veil_settle_ms = 500;
+    fm_startup_veil = TRUE;
+    fm_startup_veil_ms = 300;
+    fm_startup_veil_settle_ms = 10;
     fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
     g_free(fm_statusbar_font);
     fm_statusbar_font = NULL;
