@@ -837,6 +837,7 @@ static void on_side_width_set(GtkSpinButton* spin, gpointer unused)
 }
 
 extern gboolean fm_startup_veil; /* app-config.c */
+extern gint fm_startup_veil_ms;   /* app-config.c */
 extern gint fm_zoom_sizes[4];
 extern char* fm_statusbar_font;
 extern char* fm_menubar_font;
@@ -862,16 +863,24 @@ static GtkWidget* find_vbox(GtkWidget* w)
     return res;
 }
 
-static void on_startup_veil_toggled(GtkToggleButton* btn, gpointer unused)
+static void on_startup_veil_toggled(GtkToggleButton* btn, gpointer speed_widgets)
 {
-    fm_startup_veil = gtk_toggle_button_get_active(btn);
+    gboolean on = gtk_toggle_button_get_active(btn);
+
+    fm_startup_veil = on;
+    gtk_widget_set_sensitive(GTK_WIDGET(speed_widgets), on);
 }
 
-/* "Startup flicker mitigation" check box at the end of the Advanced tab */
+static void on_startup_veil_ms_set(GtkSpinButton* spin, gpointer unused)
+{
+    fm_startup_veil_ms = gtk_spin_button_get_value_as_int(spin);
+}
+
+/* "Startup flicker mitigating animation" check box and its speed at the end of the Advanced tab */
 static void init_startup_veil_row(GtkBuilder* builder)
 {
     GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
-    GtkWidget *box = NULL, *btn;
+    GtkWidget *box = NULL, *btn, *row, *speed, *label, *spin;
     int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
 
     for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
@@ -889,14 +898,30 @@ static void init_startup_veil_row(GtkBuilder* builder)
         g_warning("pref: no place found for the startup flicker option");
         return;
     }
-    btn = gtk_check_button_new_with_mnemonic(_("Startup _flicker mitigation"));
-    gtk_widget_set_tooltip_text(btn, _("Keep the first file view hidden until it has settled after startup. "
-                                       "Helps on slow computers, can look worse on fast ones."));
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    btn = gtk_check_button_new_with_mnemonic(_("Startup _flicker mitigating animation"));
+    gtk_widget_set_tooltip_text(btn, _("Keep the first file view of every new window hidden until it has settled, "
+                                       "then fade it in. Takes effect for windows opened afterwards."));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), fm_startup_veil);
-    g_signal_connect(btn, "toggled", G_CALLBACK(on_startup_veil_toggled), NULL);
-    gtk_widget_set_margin_top(btn, 6);
-    gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
-    gtk_widget_show(btn);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+
+    speed = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new(_("Fade-in:"));
+    spin = gtk_spin_button_new_with_range(0, 2000, 10);
+    gtk_entry_set_width_chars(GTK_ENTRY(spin), 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_startup_veil_ms);
+    gtk_widget_set_tooltip_text(spin, _("How long the fade-in takes, in milliseconds. 0 shows the view at once."));
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_startup_veil_ms_set), NULL);
+    gtk_box_pack_start(GTK_BOX(speed), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(speed), spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(speed), gtk_label_new(_("ms")), FALSE, FALSE, 0);
+    gtk_widget_set_sensitive(speed, fm_startup_veil);
+    gtk_box_pack_start(GTK_BOX(row), speed, FALSE, FALSE, 0);
+
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_startup_veil_toggled), speed);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
 }
 
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */

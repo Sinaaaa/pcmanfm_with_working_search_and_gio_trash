@@ -29,6 +29,7 @@
 /* "Startup flicker mitigation" (Preferences > Advanced): keep the first file
  * view invisible until it has settled, see the startup veil in tab-page.c */
 gboolean fm_startup_veil = FALSE;
+gint fm_startup_veil_ms = 50; /* fade-in time of the veiled view in ms; 0 = show it at once */
 
 /* Preferences > Display: icon pixel sizes of the S / M / XL / XXL buttons,
  * font ("Family Style Size", NULL = system font at 9 pt) and height in
@@ -531,6 +532,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     cfg->win_width = 640;
     cfg->win_height = 480;
     fm_startup_veil = FALSE;
+    fm_startup_veil_ms = 50;
     fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
     g_free(fm_statusbar_font);
     fm_statusbar_font = NULL;
@@ -739,6 +741,8 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
 
     fm_key_file_get_int(kf, "ui", "splitter_pos", &cfg->splitter_pos);
     fm_key_file_get_bool(kf, "ui", "startup_veil", &fm_startup_veil);
+    fm_key_file_get_int(kf, "ui", "startup_veil_ms", &fm_startup_veil_ms);
+    fm_startup_veil_ms = CLAMP(fm_startup_veil_ms, 0, 2000);
     {
         static const char* const zkeys[4] = { "icon_size_s", "icon_size_m", "icon_size_xl", "icon_size_xxl" };
         char* sf;
@@ -1286,7 +1290,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         if (cfg->maximized)
             g_string_append(buf, "maximized=1\n");
         g_string_append_printf(buf, "splitter_pos=%d\n", cfg->splitter_pos);
-        g_string_append_printf(buf, "startup_veil=%d\n", fm_startup_veil);
+        g_string_append_printf(buf, "startup_veil=%d\nstartup_veil_ms=%d\n", fm_startup_veil, fm_startup_veil_ms);
         g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",
                                fm_zoom_sizes[0], fm_zoom_sizes[1], fm_zoom_sizes[2], fm_zoom_sizes[3]);
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);

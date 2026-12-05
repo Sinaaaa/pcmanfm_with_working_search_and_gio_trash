@@ -1627,6 +1627,7 @@ static gboolean fm_tab_page_path_filter(FmFileInfo *file, gpointer user_data)
  * finished loading, or at the latest after VEIL_TIMEOUT_MS. GTK draws widget
  * opacity itself: no compositor is needed. Later tabs are not veiled. */
 extern gboolean fm_startup_veil; /* app-config.c */
+extern gint fm_startup_veil_ms;   /* app-config.c: fade-in time, 0 = none */
 
 #if GTK_CHECK_VERSION(3, 8, 0)
 #define VEIL_KEY        "fm-startup-veil"
@@ -1635,7 +1636,6 @@ extern gboolean fm_startup_veil; /* app-config.c */
 #define VEIL_FADE_KEY   "fm-veil-fade-step"
 #define VEIL_SETTLE_MS  150   /* quiet time (no rebuild, no resize) needed before the view is shown */
 #define VEIL_TIMEOUT_MS 2000  /* never keep the view hidden longer than this */
-#define VEIL_FADE_MS    180   /* fade-in duration */
 #define VEIL_FADE_STEP_MS 16
 
 /* fade the view in: smoothstep from 0 to 1 */
@@ -1643,12 +1643,13 @@ static gboolean veil_fade_cb(gpointer data)
 {
     FmTabPage* page = FM_TAB_PAGE(data);
     guint step = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(page), VEIL_FADE_KEY)) + 1;
-    gboolean more = step * VEIL_FADE_STEP_MS < VEIL_FADE_MS;
+    gint fade_ms = MAX(fm_startup_veil_ms, 1);
+    gboolean more = (gint)(step * VEIL_FADE_STEP_MS) < fade_ms;
 
     g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, GUINT_TO_POINTER(step));
     if (page->views)
     {
-        double t = more ? (double)(step * VEIL_FADE_STEP_MS) / VEIL_FADE_MS : 1.0;
+        double t = more ? (double)(step * VEIL_FADE_STEP_MS) / fade_ms : 1.0;
 
         gtk_widget_set_opacity(GTK_WIDGET(page->views), t * t * (3.0 - 2.0 * t));
     }
@@ -1668,7 +1669,12 @@ static gboolean veil_lift_cb(gpointer data)
         g_object_set_data(G_OBJECT(page), VEIL_KEY, NULL);
         g_object_set_data(G_OBJECT(page), VEIL_FADE_KEY, NULL);
         if (page->views)
-            g_timeout_add(VEIL_FADE_STEP_MS, veil_fade_cb, g_object_ref(page));
+        {
+            if (fm_startup_veil_ms <= 0) /* no fade: show it at once */
+                gtk_widget_set_opacity(GTK_WIDGET(page->views), 1.0);
+            else
+                g_timeout_add(VEIL_FADE_STEP_MS, veil_fade_cb, g_object_ref(page));
+        }
     }
     g_object_unref(page); /* the reference taken when it was scheduled */
     return FALSE;
