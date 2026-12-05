@@ -33,6 +33,7 @@
 #include <string.h>
 #include <errno.h>
 #include <glib/gstdio.h>
+#include <execinfo.h> /* backtrace(), for the find popup diagnostics */
 
 #include <gtk/gtk.h>
 
@@ -1428,6 +1429,76 @@ static GtkWindow *find_popup_main_win(GtkWindow *popup)
     return parent;
 }
 
+/* ---- temporary diagnostics: PCMANFM_DEBUG_FIND=1 pcmanfm ----
+ * Prints a backtrace to stderr whenever a find popup gets mapped, and how long
+ * it stays mapped, to find out who maps it unexpectedly at startup. */
+static void find_popup_debug_hidden(GtkWidget *w, gpointer data)
+{
+    gint64 t = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(w), "fm-find-map-time"));
+
+    g_printerr("find popup %p: hidden again after %.1f ms\n", (void*)w,
+               (g_get_monotonic_time() - t) / 1000.0);
+}
+
+static void find_popup_debug_mapped(GtkWidget *w)
+{
+    void *frames[40];
+    int n;
+
+    if (!g_getenv("PCMANFM_DEBUG_FIND"))
+        return;
+    g_printerr("find popup %p: mapped, %d x %d, at %.0f ms of uptime\n", (void*)w,
+               gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w),
+               g_get_monotonic_time() / 1000.0);
+    g_object_set_data(G_OBJECT(w), "fm-find-map-time", GSIZE_TO_POINTER(g_get_monotonic_time()));
+    if (!g_object_get_data(G_OBJECT(w), "fm-find-debug"))
+    {
+        g_object_set_data(G_OBJECT(w), "fm-find-debug", GINT_TO_POINTER(1));
+        g_signal_connect(w, "hide", G_CALLBACK(find_popup_debug_hidden), NULL);
+    }
+    {
+        GdkEvent *ev = gtk_get_current_event();
+
+        if (ev && (ev->type == GDK_KEY_PRESS || ev->type == GDK_KEY_RELEASE))
+            g_printerr("find popup %p: caused by key %s, keyval 0x%x (%s), state 0x%x\n", (void*)w,
+                       ev->type == GDK_KEY_PRESS ? "press" : "release", ev->key.keyval,
+                       gdk_keyval_name(ev->key.keyval) ? gdk_keyval_name(ev->key.keyval) : "?",
+                       ev->key.state);
+        else
+            g_printerr("find popup %p: not caused by a key event\n", (void*)w);
+        if (ev)
+            gdk_event_free(ev);
+    }
+    n = backtrace(frames, G_N_ELEMENTS(frames));
+    backtrace_symbols_fd(frames, n, 2);
+}
+
+/* ---- no black flash of the find popup under an X11 compositor ----
+ *
+ * libfm shows the find popup for every key event that reaches the file view,
+ * hands the key to the entry and hides the popup again if the entry does not
+ * accept it (a modifier, a key release, the key that launched the program, ...).
+ * All that happens within a few milliseconds, but a compositor draws a window
+ * that was mapped and not painted yet as a black box. So the popup is kept fully
+ * transparent for its first moments after it is mapped (the opacity is set
+ * before the window is shown); only a popup that stays is revealed. */
+#define FIND_POPUP_REVEAL_MS 30
+
+static gboolean find_popup_reveal_cb(gpointer data)
+{
+    GtkWidget *w = GTK_WIDGET(data);
+
+    gtk_widget_set_opacity(w, 1.0); /* also if it is hidden meanwhile: the next map starts transparent again */
+    g_object_unref(w);
+    return FALSE;
+}
+
+static void find_popup_hide_until_stable(GtkWidget *w)
+{
+    gtk_widget_set_opacity(w, 0.0);
+    g_timeout_add(FIND_POPUP_REVEAL_MS, find_popup_reveal_cb, g_object_ref(w));
+}
+
 static gboolean find_popup_map_hook(GSignalInvocationHint *hint, guint n_values,
                                     const GValue *values, gpointer data)
 {
@@ -1446,6 +1517,8 @@ static gboolean find_popup_map_hook(GSignalInvocationHint *hint, guint n_values,
     if (gtk_window_get_window_type(GTK_WINDOW(w)) != GTK_WINDOW_POPUP
         || !entry) /* not a popup with an entry: a tooltip, a completion list, ... */
         return TRUE;
+    find_popup_hide_until_stable(w);
+    find_popup_debug_mapped(w);
     gtk_style_context_add_class(gtk_widget_get_style_context(w), "fm-find-popup");
     main_win = find_popup_main_win(GTK_WINDOW(w));
     if (!main_win || !FM_MAIN_WIN(main_win)->folder_view)
