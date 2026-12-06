@@ -756,6 +756,139 @@ static gboolean hook_job_finished(GSignalInvocationHint* ihint, guint n, const G
     return TRUE;
 }
 
+
+/* ---- paste with auto rename ----
+ *
+ * "Paste with Auto Rename" (main-win.c) arms this just before it lets libfm paste. The next
+ * copy or move job that comes up is then taken over when it is prepared: the handlers libfm's
+ * progress window has on its "ask-rename" signal (the "file exists" dialog) are blocked and
+ * ours is connected instead, which answers every name conflict at once with "rename" and the
+ * next free name. */
+static gint64 auto_rename_armed = 0; /* monotonic time of arming, 0 = not armed */
+
+void fm_auto_rename_arm(void)
+{
+    auto_rename_armed = g_get_monotonic_time();
+}
+
+void fm_auto_rename_disarm(void)
+{
+    auto_rename_armed = 0;
+}
+
+/* The name @dest would get with a number in brackets before its extension, the first
+ * one that is free: "1.mp3" -> "1(1).mp3"; a number already there is counted up:
+ * "1(11).mp3" -> "1(12).mp3". ".tar.gz" and the like are kept together, folders
+ * have no extension. A new string, NULL if @dest has no parent folder. */
+static char* auto_free_name(FmFileInfo* src, FmFileInfo* dest)
+{
+    FmPath* dpath = fm_file_info_get_path(dest);
+    FmPath* parent = fm_path_get_parent(dpath);
+    const char* base = fm_path_get_basename(dpath);
+    const char* dot = fm_file_info_is_dir(src) ? NULL : strrchr(base, '.');
+    char *stem, *ext, *result = NULL;
+    guint n = 1, tries;
+    gsize len;
+
+    if (!parent)
+        return NULL;
+    if (dot && dot != base)
+    {
+        stem = g_strndup(base, dot - base);
+        ext = g_strdup(dot);
+        if (g_str_has_suffix(stem, ".tar") && strlen(stem) > 4)
+        {
+            char* joined = g_strconcat(".tar", ext, NULL);
+
+            g_free(ext);
+            ext = joined;
+            stem[strlen(stem) - 4] = '\0';
+        }
+    }
+    else
+    {
+        stem = g_strdup(base);
+        ext = g_strdup("");
+    }
+    /* "(N)" at the end of the name: count that one up */
+    len = strlen(stem);
+    if (len > 3 && stem[len - 1] == ')')
+    {
+        char* open = strrchr(stem, '(');
+
+        if (open && open != stem && (stem + len - 1) - open > 1 && (stem + len - 1) - open <= 9)
+        {
+            char* p;
+            gboolean digits = TRUE;
+
+            for (p = open + 1; p < stem + len - 1; p++)
+                if (!g_ascii_isdigit(*p))
+                    digits = FALSE;
+            if (digits)
+            {
+                n = (guint)atoi(open + 1) + 1;
+                *open = '\0';
+            }
+        }
+    }
+    for (tries = 0; tries < 100000 && !result; tries++, n++)
+    {
+        char* name = g_strdup_printf("%s(%u)%s", stem, n, ext);
+        FmPath* child = fm_path_new_child(parent, name);
+        GFile* gf = fm_path_to_gfile(child);
+        gboolean taken = g_file_query_exists(gf, NULL);
+
+        g_object_unref(gf);
+        fm_path_unref(child);
+        if (taken)
+            g_free(name);
+        else
+            result = name;
+    }
+    g_free(stem);
+    g_free(ext);
+    return result;
+}
+
+static FmFileOpOption on_auto_ask_rename(FmFileOpsJob* job, FmFileInfo* src, FmFileInfo* dest,
+                                         char** new_name, gpointer user_data)
+{
+    char* name = auto_free_name(src, dest);
+
+    if (!name)
+        return FM_FILE_OP_SKIP;
+    g_free(*new_name);
+    *new_name = name; /* libfm frees it */
+    return FM_FILE_OP_RENAME;
+}
+
+static gboolean hook_auto_prepared(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    GObject* obj = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+    FmFileOpsJob* job;
+    guint id;
+
+    if (!auto_rename_armed || !obj || !FM_IS_FILE_OPS_JOB(obj))
+        return TRUE;
+    job = FM_FILE_OPS_JOB(obj);
+    if (job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)
+        return TRUE;
+    if (g_get_monotonic_time() - auto_rename_armed > 5 * G_USEC_PER_SEC)
+    {
+        auto_rename_armed = 0; /* too old: it was meant for another job, if any */
+        return TRUE;
+    }
+    auto_rename_armed = 0;
+    id = g_signal_lookup("ask-rename", fm_file_ops_job_get_type());
+    if (id)
+    {
+        /* the handlers connected so far (the progress window's) are silenced, ours comes after */
+        g_signal_handlers_block_matched(job, G_SIGNAL_MATCH_ID, id, 0, NULL, NULL, NULL);
+        g_signal_connect(job, "ask-rename", G_CALLBACK(on_auto_ask_rename), NULL);
+    }
+    return TRUE;
+}
+
 /* A signal is only known once the class of its type has been set up, which
  * libfm does when the first instance is made - too late for us here. */
 static guint lookup_signal(const char* name, GType type)
@@ -792,6 +925,9 @@ void fm_undo_init(void)
     id = lookup_signal("ask-rename", fm_file_ops_job_get_type());
     if (id)
         g_signal_add_emission_hook(id, 0, hook_job_flag, NULL, NULL);
+    id = g_signal_lookup("prepared", fm_file_ops_job_get_type());
+    if (id)
+        g_signal_add_emission_hook(id, 0, hook_auto_prepared, NULL, NULL);
 }
 
 /* ---- renaming ---- */

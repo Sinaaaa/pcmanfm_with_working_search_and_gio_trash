@@ -316,6 +316,9 @@ void fm_dnd_log(const char* fmt, ...)
 #define DROP_REBUILD_KEY   "fm-drop-rebuild-id"
 #define DRAG_END_ATTACHED  "fm-drag-end-attached"
 
+extern gboolean fm_drop_rebuild;       /* app-config.c: Preferences > Advanced */
+extern gint fm_drop_rebuild_max_items; /* app-config.c: 0 = no limit */
+
 static gboolean drop_rebuild_idle(gpointer data)
 {
     FmTabPage* page = data;
@@ -323,6 +326,8 @@ static gboolean drop_rebuild_idle(gpointer data)
 
     g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, NULL); /* un-debounce */
     if (g_source_is_destroyed(g_main_current_source()))
+        return FALSE;
+    if (!fm_drop_rebuild) /* switched off while it was waiting */
         return FALSE;
     if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
         return FALSE;
@@ -338,6 +343,17 @@ static gboolean drop_rebuild_idle(gpointer data)
 
 static void schedule_drop_rebuild(FmTabPage* page)
 {
+    FmFolderModel* model;
+
+    if (!fm_drop_rebuild)
+        return; /* switched off in Preferences > Advanced: nothing is rebuilt after a drag and drop */
+    model = page->folder_view ? fm_folder_view_get_model(page->folder_view) : NULL;
+    if (fm_drop_rebuild_max_items > 0 && model
+        && gtk_tree_model_iter_n_children(GTK_TREE_MODEL(model), NULL) > fm_drop_rebuild_max_items)
+    {
+        DND_LOG("view rebuild: skipped, the folder shows more than %d items", fm_drop_rebuild_max_items);
+        return;
+    }
     if (g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY))
         return; /* already scheduled */
     guint id = g_timeout_add(150, drop_rebuild_idle, page);
@@ -2626,7 +2642,7 @@ static gboolean cut_action_hook(GSignalInvocationHint* hint, guint n, const GVal
         cut_pending_time = g_get_monotonic_time();
         g_debug("cut: action Copy");
     }
-    else if (strcmp(name, "Paste") == 0 && cut_paths)
+    else if ((strcmp(name, "Paste") == 0 || strcmp(name, "PasteRename") == 0) && cut_paths)
     {
         g_debug("cut: action Paste, the cut is over");
         g_idle_add(cut_clear_idle, NULL); /* libfm empties the clipboard after moving cut files */

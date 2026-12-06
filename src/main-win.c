@@ -86,6 +86,7 @@ static void on_new_tab(GtkAction* act, FmMainWin* win);
 static void on_close_tab(GtkAction* act, FmMainWin* win);
 static void on_close_win(GtkAction* act, FmMainWin* win);
 static void on_open(GtkAction* act, FmMainWin* win);
+static void on_paste_auto_rename(GtkAction* act, FmMainWin* win);
 
 static void on_link(GtkAction* act, FmMainWin* win);
 static void on_copy_to(GtkAction* act, FmMainWin* win);
@@ -507,8 +508,6 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* 
 
     if(fv != win->folder_view)
         return;
-    act = gtk_ui_manager_get_action(win->ui, "/menubar/EditMenu/Open");
-    gtk_action_set_sensitive(act, has_selected);
     act = gtk_ui_manager_get_action(win->ui, "/menubar/EditMenu/Cut");
     gtk_action_set_sensitive(act, has_selected);
     act = gtk_ui_manager_get_action(win->ui, "/menubar/EditMenu/Copy");
@@ -3613,6 +3612,24 @@ static void on_location(GtkAction* act, FmMainWin* win)
         gtk_widget_show(gtk_ui_manager_get_widget(win->ui, "/toolbar/Go"));
         gtk_widget_hide(GTK_WIDGET(win->path_bar));
     }
+}
+
+/* Edit > Paste with Auto Rename: the usual paste, but a name that is already taken in the
+ * folder is not asked about; the pasted file gets the next free name instead (1.mp3 becomes
+ * 1(1).mp3, 1(11).mp3 becomes 1(12).mp3). The work is done in undo.c, which watches
+ * libfm's file jobs: it is told that the next copy or move job is meant to rename. */
+void fm_auto_rename_arm(void);    /* undo.c */
+void fm_auto_rename_disarm(void); /* undo.c */
+
+static void on_paste_auto_rename(GtkAction* act, FmMainWin* win)
+{
+    FmPath* cwd = win->current_page ? fm_tab_page_get_cwd(win->current_page) : NULL;
+
+    if (!cwd)
+        return;
+    fm_auto_rename_arm();
+    if (!fm_clipboard_paste_files(GTK_WIDGET(win), cwd))
+        fm_auto_rename_disarm(); /* nothing was pasted, so no job is going to come */
 }
 
 static void bounce_action(GtkAction* act, FmMainWin* win)

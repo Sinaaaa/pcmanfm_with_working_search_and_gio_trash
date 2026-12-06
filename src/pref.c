@@ -959,6 +959,72 @@ static void init_startup_veil_row(GtkBuilder* builder)
                  &fm_folder_veil, &fm_folder_veil_ms, &fm_folder_veil_settle_ms, 2);
 }
 
+
+/* ---- view refresh after drag and drop (Advanced tab) ---- */
+extern gboolean fm_drop_rebuild;       /* app-config.c */
+extern gint fm_drop_rebuild_max_items; /* app-config.c */
+
+static void on_drop_rebuild_toggled(GtkToggleButton* btn, gpointer limit_box)
+{
+    fm_drop_rebuild = gtk_toggle_button_get_active(btn);
+    gtk_widget_set_sensitive(GTK_WIDGET(limit_box), fm_drop_rebuild);
+}
+
+static void on_drop_rebuild_limit_set(GtkSpinButton* spin, gpointer unused)
+{
+    fm_drop_rebuild_max_items = gtk_spin_button_get_value_as_int(spin);
+}
+
+/* "[x] Rebuild the file view after a drag and drop     only up to [ ] items" */
+static void init_drop_rebuild_row(GtkBuilder* builder)
+{
+    GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
+    GtkWidget *box = NULL, *row, *btn, *limit, *spin;
+    int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
+
+    for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
+    {
+        GtkWidget* page = gtk_notebook_get_nth_page(nb, i);
+        const char* text = gtk_notebook_get_tab_label_text(nb, page);
+
+        if (text && (g_strcmp0(text, _("Advanced")) == 0 || g_strcmp0(text, "Advanced") == 0))
+            box = find_vbox(page);
+    }
+    if (!box && n > 0)
+        box = find_vbox(gtk_notebook_get_nth_page(nb, n - 1));
+    if (!box)
+    {
+        g_warning("pref: no place found for the drag and drop refresh option");
+        return;
+    }
+
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    btn = gtk_check_button_new_with_mnemonic(_("Rebuild the file view after a _drag and drop"));
+    gtk_widget_set_tooltip_text(btn, _("After a drag and drop ends, the file view is rebuilt to clear "
+                                       "glitches that Wayland can leave behind. In a folder with very "
+                                       "many files this takes a noticeable moment. When this is off, "
+                                       "the view is never rebuilt after a drag and drop."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), fm_drop_rebuild);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+
+    limit = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(limit), gtk_label_new(_("but not in folders with more than")), FALSE, FALSE, 0);
+    spin = gtk_spin_button_new_with_range(0, 1000000, 500);
+    gtk_entry_set_width_chars(GTK_ENTRY(spin), 8);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_drop_rebuild_max_items);
+    gtk_widget_set_tooltip_text(spin, _("Folders showing more items than this are not rebuilt. 0 means no limit."));
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_drop_rebuild_limit_set), NULL);
+    gtk_box_pack_start(GTK_BOX(limit), spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(limit), gtk_label_new(_("items (0 = no limit)")), FALSE, FALSE, 0);
+    gtk_widget_set_sensitive(limit, fm_drop_rebuild);
+    gtk_box_pack_start(GTK_BOX(row), limit, FALSE, FALSE, 0);
+
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_drop_rebuild_toggled), limit);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
+
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
 
 /* system font at 9 pt: what the status bar uses while no font is set */
@@ -1466,6 +1532,7 @@ static void init_cut_color_row(GtkBuilder* builder) { }
 static void init_view_font_row(GtkBuilder* builder) { }
 static void init_side_font_row(GtkBuilder* builder) { }
 static void init_startup_veil_row(GtkBuilder* builder) { }
+static void init_drop_rebuild_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
@@ -1628,6 +1695,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_side_font_row(builder); /* the row below it */
         init_cut_color_row(builder);
         init_startup_veil_row(builder);
+        init_drop_rebuild_row(builder);
         init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */
