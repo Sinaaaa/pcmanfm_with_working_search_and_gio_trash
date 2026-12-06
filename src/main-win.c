@@ -1729,6 +1729,34 @@ static void keep_active_look_setup(FmMainWin *win)
     g_signal_connect_after(win, "window-state-event", G_CALLBACK(on_win_state_keep_look), NULL);
     g_signal_connect_after(win, "notify::is-active", G_CALLBACK(on_win_active_keep_look), NULL);
 }
+
+/* No edge-hit glow in scrolled windows. When a view is scrolled against its top, bottom or
+ * side, GTK fades in a dark line with a light gradient at that edge ("overshoot"). In a
+ * folder with too few files to scroll, that animation could stay stuck on the screen. The
+ * theme draws it on the overshoot nodes of the scrolled window, so they are made empty
+ * here, for the whole program. The "undershoot" (a hint that there is more to scroll to)
+ * is not touched. */
+static void no_scroll_overshoot_setup(void)
+{
+    static gboolean done = FALSE;
+
+    if (!done)
+    {
+        GtkCssProvider *provider = gtk_css_provider_new();
+        GdkScreen *screen = gdk_screen_get_default();
+        const char *css =
+            "scrolledwindow overshoot.top, scrolledwindow overshoot.bottom,"
+            "scrolledwindow overshoot.left, scrolledwindow overshoot.right"
+            "{ background-image: none; background-color: transparent;"
+            "  border-color: transparent; box-shadow: none; }";
+
+        done = TRUE;
+        if (screen && gtk_css_provider_load_from_data(provider, css, -1, NULL))
+            gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(provider),
+                                                      GTK_STYLE_PROVIDER_PRIORITY_USER);
+        g_object_unref(provider);
+    }
+}
 #endif
 
 static void fm_main_win_init(FmMainWin *win)
@@ -1757,6 +1785,7 @@ static void fm_main_win_init(FmMainWin *win)
     all_wins = g_slist_prepend(all_wins, win);
 #if GTK_CHECK_VERSION(3, 0, 0)
     keep_active_look_setup(win);
+    no_scroll_overshoot_setup();
 #endif
 
     /* every window should have its own window group.
