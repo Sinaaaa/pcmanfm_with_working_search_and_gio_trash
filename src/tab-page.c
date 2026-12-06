@@ -307,17 +307,144 @@ void fm_dnd_log(const char* fmt, ...)
 
 /* ---- refresh view after drag-and-drop ----
  *
- * On Wayland a drag-and-drop can leave the source view visually glitched
- * (stale drag highlight, misplaced rows, half-scrolled) even after drag-end.
- * Rebuild the view exactly the way a zoom change does, but keep the current
- * icon size. The rebuild is delayed so the drop is fully processed first.
+ * After a drag and drop (a cancelled one, a drop on another program, a drop
+ * that never got answered under Wayland) the view can be left with stale input
+ * state: a "pressed" mouse button and old press coordinates that nobody
+ * released, a rubber band that is still being drawn, a drag highlight. That
+ * shows as ghost selection boxes and files getting selected while the mouse is
+ * merely clicked or moved.
+ *
+ * The refresh is soft: the view widget, its renderers, the model and the
+ * thumbnails are NOT touched (no mode switch, no thumb_batch_start(), no icon
+ * size change). It
+ *  1. ends a pending button press / rubber band by delivering button-release
+ *     events to the view, positioned outside of it so that they cannot
+ *     activate or select anything,
+ *  2. removes drag highlights,
+ *  3. lays the view out again and repaints it, and updates the hover state.
+ * Step 1 is skipped when a button is physically held, or a drag is still
+ * open, so that a new action of the user is never disturbed.
+ * The old full rebuild (the way a zoom change does it) can be switched back on
+ * with "drop_rebuild_full=1" in the [ui] group of the profile; there is no
+ * item limit for either.
  */
 
 #define DROP_REBUILD_KEY   "fm-drop-rebuild-id"
 #define DRAG_END_ATTACHED  "fm-drag-end-attached"
 
 extern gboolean fm_drop_rebuild;       /* app-config.c: Preferences > Advanced */
-extern gint fm_drop_rebuild_max_items; /* app-config.c: 0 = no limit */
+extern gboolean fm_drop_rebuild_full;  /* app-config.c: hidden key drop_rebuild_full */
+
+static GdkDragContext* dnd_active; /* see "drag and drop that cannot get stuck" below */
+
+#if GTK_CHECK_VERSION(3, 20, 0)
+static GtkWidget* view_inner_widget(FmTabPage* page);
+
+/* the window the rows of the inner view are drawn into */
+static GdkWindow* drop_view_bin_window(GtkWidget* inner)
+{
+    GdkWindow* win = gtk_widget_get_window(inner);
+    GList* kids;
+    GdkWindow* bin = NULL;
+
+    if (GTK_IS_TREE_VIEW(inner))
+        return gtk_tree_view_get_bin_window(GTK_TREE_VIEW(inner));
+    if (!win)
+        return NULL;
+    kids = gdk_window_get_children(win); /* the icon views draw into a child of their window */
+    if (kids)
+        bin = kids->data;
+    g_list_free(kids);
+    return bin ? bin : win;
+}
+
+/* buttons the pointer really holds down right now */
+static GdkModifierType drop_pointer_buttons(GdkWindow* win, GdkDevice* ptr)
+{
+    GdkModifierType mask = 0;
+
+    gdk_window_get_device_position(win, ptr, NULL, NULL, &mask);
+    return mask & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK
+                   | GDK_BUTTON4_MASK | GDK_BUTTON5_MASK);
+}
+
+static void drop_release_buttons(GtkWidget* inner, GdkWindow* bin, GdkDevice* ptr)
+{
+    guint button;
+
+    for (button = 1; button <= 3; button++)
+    {
+        GdkEvent* ev = gdk_event_new(GDK_BUTTON_RELEASE);
+
+        ev->button.window = g_object_ref(bin);
+        ev->button.send_event = TRUE;
+        ev->button.time = GDK_CURRENT_TIME;
+        ev->button.x = ev->button.y = -1;      /* outside of every row */
+        ev->button.x_root = ev->button.y_root = -1;
+        ev->button.state = 0;
+        ev->button.button = button;
+        gdk_event_set_device(ev, ptr);
+        gtk_widget_event(inner, ev);
+        gdk_event_free(ev);
+    }
+}
+
+/* a motion event at the real pointer position: hover state of the rows */
+static void drop_refresh_hover(GtkWidget* inner, GdkWindow* bin, GdkDevice* ptr)
+{
+    gint x, y, w, h;
+    GdkEvent* ev;
+
+    gdk_window_get_device_position(bin, ptr, &x, &y, NULL);
+    w = gdk_window_get_width(bin);
+    h = gdk_window_get_height(bin);
+    if (x < 0 || y < 0 || x >= w || y >= h)
+        return; /* the pointer is somewhere else */
+    ev = gdk_event_new(GDK_MOTION_NOTIFY);
+    ev->motion.window = g_object_ref(bin);
+    ev->motion.send_event = TRUE;
+    ev->motion.time = GDK_CURRENT_TIME;
+    ev->motion.x = x;
+    ev->motion.y = y;
+    ev->motion.state = 0;
+    gdk_event_set_device(ev, ptr);
+    gtk_widget_event(inner, ev);
+    gdk_event_free(ev);
+}
+
+static void drop_soft_refresh(FmTabPage* page)
+{
+    GtkWidget* inner = view_inner_widget(page);
+    GdkWindow* bin;
+    GdkSeat* seat;
+    GdkDevice* ptr;
+
+    if (!inner || !gtk_widget_get_realized(inner))
+        return;
+    bin = drop_view_bin_window(inner);
+    seat = gdk_display_get_default_seat(gtk_widget_get_display(inner));
+    ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+
+    if (bin && ptr && !dnd_active && drop_pointer_buttons(bin, ptr) == 0)
+    {
+        DND_LOG("view refresh: releasing stale button state");
+        drop_release_buttons(inner, bin, ptr);
+    }
+    else
+        DND_LOG("view refresh: button state left alone (%s)",
+                dnd_active ? "a drag is open" : (ptr ? "a button is held" : "no pointer"));
+    gtk_drag_unhighlight(inner);
+    if (GTK_IS_TREE_VIEW(inner))
+        gtk_tree_view_set_drag_dest_row(GTK_TREE_VIEW(inner), NULL, GTK_TREE_VIEW_DROP_BEFORE);
+    gtk_widget_queue_resize(inner);   /* layout again, from the cached row sizes */
+    gtk_widget_queue_draw(inner);
+    if (bin && ptr && !dnd_active && drop_pointer_buttons(bin, ptr) == 0)
+        drop_refresh_hover(inner, bin, ptr);
+}
+
+#else
+static void drop_soft_refresh(FmTabPage* page) { } /* needs GTK 3.20 (GdkSeat) */
+#endif
 
 static gboolean drop_rebuild_idle(gpointer data)
 {
@@ -331,10 +458,15 @@ static gboolean drop_rebuild_idle(gpointer data)
         return FALSE;
     if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
         return FALSE;
+    if (!fm_drop_rebuild_full)
+    {
+        drop_soft_refresh(page);
+        return FALSE;
+    }
     mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
     if (zoom_global_get(mode) == 0)
         return FALSE; /* mode has no zoom level - nothing to rebuild with */
-    DND_LOG("view rebuild: refreshing view (mode %d, size %u)",
+    DND_LOG("view rebuild: full rebuild (mode %d, size %u)",
             (int)mode, zoom_desired(page, mode));
     /* same rebuild as a zoom change, but with the current size */
     zoom_regenerate(page, mode, zoom_desired(page, mode));
@@ -343,20 +475,13 @@ static gboolean drop_rebuild_idle(gpointer data)
 
 static void schedule_drop_rebuild(FmTabPage* page)
 {
-    FmFolderModel* model;
+    guint id;
 
     if (!fm_drop_rebuild)
-        return; /* switched off in Preferences > Advanced: nothing is rebuilt after a drag and drop */
-    model = page->folder_view ? fm_folder_view_get_model(page->folder_view) : NULL;
-    if (fm_drop_rebuild_max_items > 0 && model
-        && gtk_tree_model_iter_n_children(GTK_TREE_MODEL(model), NULL) > fm_drop_rebuild_max_items)
-    {
-        DND_LOG("view rebuild: skipped, the folder shows more than %d items", fm_drop_rebuild_max_items);
-        return;
-    }
+        return; /* switched off in Preferences > Advanced: nothing is refreshed after a drag and drop */
     if (g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY))
         return; /* already scheduled */
-    guint id = g_timeout_add(150, drop_rebuild_idle, page);
+    id = g_timeout_add(150, drop_rebuild_idle, page);
     g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, GUINT_TO_POINTER(id));
 }
 
@@ -818,6 +943,11 @@ static void dnd_check_stale_selection(GtkWidget* w, GdkDragContext* ctx)
     gboolean stale = FALSE;
     int n = 0;
 
+    /* A new drag: what was noted for the one before is void. Otherwise a drag that cannot be
+     * noted below (not from a file view, nothing selected) would keep the files of the last
+     * one, and its drop would be "corrected" to those. */
+    dnd_src_files_free();
+    fm_undo_forget_drag_sources();
     if (!sv)
         return;
     sel = fm_folder_view_dup_selected_files(FM_FOLDER_VIEW(sv));

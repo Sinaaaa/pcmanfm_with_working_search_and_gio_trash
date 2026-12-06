@@ -593,7 +593,7 @@ static void fix_drop_action(const GValue* pv, guint n, FmPathList* files)
     GdkKeymap* keymap;
     GFile* gf;
     GFileInfo* gi;
-    guint32 src_dev;
+    guint32 src_dev, dest_dev;
     guint want;
 
     if (!dd || !FM_IS_DND_DEST(dd) || (action != GDK_ACTION_COPY && action != GDK_ACTION_MOVE))
@@ -627,10 +627,23 @@ static void fix_drop_action(const GValue* pv, guint n, FmPathList* files)
         return;
     src_dev = g_file_info_get_attribute_uint32(gi, G_FILE_ATTRIBUTE_UNIX_DEVICE);
     g_object_unref(gi);
-    want = (src_dev && src_dev == fm_file_info_get_dev(dest)) ? GDK_ACTION_MOVE : GDK_ACTION_COPY;
-    fm_dnd_log("undo:   action was %u (from the stale list); the real files are on device %u, "
+    dest_dev = (guint32)fm_file_info_get_dev(dest);
+    if (!dest_dev) /* libfm's info of the target has no device: ask the file system */
+    {
+        GFile* dgf = fm_path_to_gfile(dpath);
+        GFileInfo* dgi = g_file_query_info(dgf, G_FILE_ATTRIBUTE_UNIX_DEVICE, 0, NULL, NULL);
+
+        if (dgi)
+        {
+            dest_dev = g_file_info_get_attribute_uint32(dgi, G_FILE_ATTRIBUTE_UNIX_DEVICE);
+            g_object_unref(dgi);
+        }
+        g_object_unref(dgf);
+    }
+    want = (src_dev && src_dev == dest_dev) ? GDK_ACTION_MOVE : GDK_ACTION_COPY;
+    fm_dnd_log("undo:   action was %u (libfm's choice); the dragged files are on device %u, "
                "the target on %u: action is now %u", action, (unsigned)src_dev,
-               (unsigned)fm_file_info_get_dev(dest), want);
+               (unsigned)dest_dev, want);
     if (want != action)
         g_value_set_uint((GValue*)&pv[3], want); /* libfm's handler reads this very value */
 }
@@ -672,11 +685,17 @@ static gboolean hook_files_dropped(GSignalInvocationHint* ihint, guint n, const 
                 fm_dnd_log("undo: libfm's list is NOT what is being dragged (stale cache in its "
                            "drop target): replacing it with the dragged files");
                 rebuild_drop_list(files);
-                fix_drop_action(pv, n, files);
                 mismatch = FALSE;
             }
             else if (mismatch)
                 stale = TRUE; /* nothing known to put in its place */
+            if (!stale)
+                /* The default action (move on the same filesystem, else copy) was worked out
+                 * by libfm's drop target while the pointer hovered, from what it remembered of
+                 * an earlier drag; so it can be a copy although the files are on the same
+                 * filesystem as the target. Decide it again from the files that really are
+                 * dragged, whether libfm's list was right or not. */
+                fix_drop_action(pv, n, files);
         }
         if (stale)
         {
