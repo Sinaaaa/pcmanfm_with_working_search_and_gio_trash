@@ -1389,7 +1389,80 @@ static void init_side_font_row(GtkBuilder* builder)
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);
 }
+
+/* Label color of cut files (Display tab): files that were cut (Ctrl+X, Cut in
+ * the popup menu) wait for their paste with this label color. Black by
+ * default; the button is for dark themes where black would not be seen. */
+extern guint fm_cut_label_rgb; /* app-config.c, 0xRRGGBB */
+
+static void on_cut_color_set(GtkColorButton* btn, GtkWidget* reset_btn)
+{
+    GdkRGBA c;
+
+    gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(btn), &c);
+    fm_cut_label_rgb = (((guint)(c.red * 255.0 + 0.5) & 0xff) << 16)
+                     | (((guint)(c.green * 255.0 + 0.5) & 0xff) << 8)
+                     |  ((guint)(c.blue * 255.0 + 0.5) & 0xff);
+    gtk_widget_set_sensitive(reset_btn, fm_cut_label_rgb != 0);
+    fm_config_emit_changed(fm_config, "cut_files"); /* tab pages redraw their labels */
+}
+
+static void on_cut_color_reset(GtkButton* reset_btn, GtkColorButton* btn)
+{
+    GdkRGBA black = { 0.0, 0.0, 0.0, 1.0 };
+
+    fm_cut_label_rgb = 0x000000;
+    g_signal_handlers_block_by_func(btn, on_cut_color_set, reset_btn);
+    gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(btn), &black);
+    g_signal_handlers_unblock_by_func(btn, on_cut_color_set, reset_btn);
+    gtk_widget_set_sensitive(GTK_WIDGET(reset_btn), FALSE);
+    fm_config_emit_changed(fm_config, "cut_files");
+}
+
+static void init_cut_color_row(GtkBuilder* builder)
+{
+    GObject* anchor = gtk_builder_get_object(builder, "si_unit"); /* a Display tab option */
+    GtkWidget *box = NULL, *w, *row, *label, *btn, *reset;
+    GdkRGBA c;
+
+    for (w = anchor ? gtk_widget_get_parent(GTK_WIDGET(anchor)) : NULL; w; w = gtk_widget_get_parent(w))
+        if (GTK_IS_BOX(w) && gtk_orientable_get_orientation(GTK_ORIENTABLE(w)) == GTK_ORIENTATION_VERTICAL)
+        {
+            box = w;
+            break;
+        }
+    if (!box)
+    {
+        g_warning("pref: no place found for the cut file label color option");
+        return;
+    }
+
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("_Cut file color:"));
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    c.red = ((fm_cut_label_rgb >> 16) & 0xff) / 255.0;
+    c.green = ((fm_cut_label_rgb >> 8) & 0xff) / 255.0;
+    c.blue = (fm_cut_label_rgb & 0xff) / 255.0;
+    c.alpha = 1.0;
+    btn = gtk_color_button_new_with_rgba(&c);
+    gtk_color_button_set_title(GTK_COLOR_BUTTON(btn), _("Label color of cut files"));
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), btn);
+    gtk_widget_set_tooltip_text(btn, _("Label color of files that are cut and wait to be pasted"));
+    reset = gtk_button_new_with_label(_("Default"));
+    gtk_widget_set_tooltip_text(reset, _("Use black"));
+    gtk_widget_set_sensitive(reset, fm_cut_label_rgb != 0);
+    g_signal_connect(btn, "color-set", G_CALLBACK(on_cut_color_set), reset);
+    g_signal_connect(reset, "clicked", G_CALLBACK(on_cut_color_reset), btn);
+
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), reset, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
 #else
+static void init_cut_color_row(GtkBuilder* builder) { }
 static void init_view_font_row(GtkBuilder* builder) { }
 static void init_side_font_row(GtkBuilder* builder) { }
 static void init_startup_veil_row(GtkBuilder* builder) { }
@@ -1553,6 +1626,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
 
         init_view_font_row(builder);
         init_side_font_row(builder); /* the row below it */
+        init_cut_color_row(builder);
         init_startup_veil_row(builder);
         init_status_and_zoom_rows(builder);
 

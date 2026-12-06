@@ -92,6 +92,8 @@ static void on_folder_content_changed(FmFolder* folder, FmTabPage* page);
 static FmJobErrorAction on_folder_error(FmFolder* folder, GError* err, FmJobErrorSeverity severity, FmTabPage* page);
 
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page);
+static void cut_note_active_page(FmTabPage* page);
+static void cut_forget_page(FmTabPage* page);
 #if FM_CHECK_VERSION(1, 2, 0)
 static void  on_folder_view_columns_changed(FmFolderView *fv, FmTabPage *page);
 #endif
@@ -1190,6 +1192,7 @@ static void fm_tab_page_finalize(GObject *object)
 
     g_return_if_fail(object != NULL);
     g_return_if_fail(FM_IS_TAB_PAGE(object));
+    cut_forget_page(FM_TAB_PAGE(object));
 
     page = (FmTabPage*)object;
 
@@ -1401,6 +1404,7 @@ static char* size_text_compact(const char* size_str)
 
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page)
 {
+    cut_note_active_page(page);
     char* msg = page->status_text[FM_STATUS_TEXT_SELECTED_FILES];
     GString *str;
     g_free(msg);
@@ -1557,6 +1561,7 @@ static void  on_folder_view_columns_changed(FmFolderView *fv, FmTabPage *page)
 
 static gboolean on_folder_view_focus_in(GtkWidget *widget, GdkEvent *event, FmTabPage *page)
 {
+    cut_note_active_page(page);
     g_signal_emit(page, signals[GOT_FOCUS], 0);
     return FALSE;
 }
@@ -2272,6 +2277,7 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode)
 /* 0: a selected row keeps the theme's selection colors (a mark is not visible
  * until the row is deselected); 1: the mark color is drawn on selected rows too */
 #define LABEL_MARK_ON_SELECTED 0
+#define LABEL_MARK_ALSO_SELECTED 0x02000000u /* bit in the LABEL_MARK_RGB value: paint this one on selected rows too (cut files) */
 #define LABEL_MARK_RGB      "fm-label-mark-rgb"     /* on a renderer: 0x01RRGGBB while the row being drawn is marked */
 
 /* the extension starts at the last '.'; folders and ".dotfiles" have none */
@@ -2405,9 +2411,35 @@ static void label_cell_render(GtkCellRenderer* cell, cairo_t* cr, GtkWidget* wid
 
     if (!orig)
         return;
-    if (!rgb || ((flags & GTK_CELL_RENDERER_SELECTED) && !LABEL_MARK_ON_SELECTED))
+    if (!rgb || ((flags & GTK_CELL_RENDERER_SELECTED) && !LABEL_MARK_ON_SELECTED && !(rgb & LABEL_MARK_ALSO_SELECTED)))
     {
         orig(cell, cr, widget, background_area, cell_area, flags);
+        return;
+    }
+    if (flags & GTK_CELL_RENDERER_SELECTED) /* only for LABEL_MARK_ALSO_SELECTED rows, see above */
+    {
+        /* A selected cell is drawn with its selection background, so masking it as a whole would
+         * fill the background with the color. Instead: the label alone (drawn as not selected) is
+         * the mask; it is cut out of the normally drawn selected cell, and the colored label is
+         * put into the hole. The selection background keeps its theme color, and the antialiased
+         * edges of the letters blend correctly. */
+        cairo_pattern_t *text, *sel;
+
+        cairo_push_group(cr);
+        orig(cell, cr, widget, background_area, cell_area, flags & ~GTK_CELL_RENDERER_SELECTED);
+        text = cairo_pop_group(cr);
+        cairo_push_group(cr);
+        orig(cell, cr, widget, background_area, cell_area, flags);
+        cairo_set_operator(cr, CAIRO_OPERATOR_DEST_OUT);
+        cairo_mask(cr, text);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_set_source_rgb(cr, ((rgb >> 16) & 0xff) / 255.0, ((rgb >> 8) & 0xff) / 255.0, (rgb & 0xff) / 255.0);
+        cairo_mask(cr, text);
+        sel = cairo_pop_group(cr);
+        cairo_set_source(cr, sel);
+        cairo_paint(cr);
+        cairo_pattern_destroy(sel);
+        cairo_pattern_destroy(text);
         return;
     }
     cairo_push_group(cr);
@@ -2432,6 +2464,270 @@ static void label_render_hook(GtkCellRenderer* r)
         return;
     g_hash_table_insert(label_render_orig, k, (gpointer)k->render);
     k->render = label_cell_render;
+}
+
+
+/* ---- label color of cut files ----
+ *
+ * Files that were cut (Ctrl+X, "Cut" in libfm's popup menu, another program's
+ * cut) get the label color of Preferences > Display > "Cut file color" until
+ * the cut is over. libfm tells us nothing about a cut, but it puts the files
+ * on the clipboard as "x-special/gnome-copied-files" ("cut" or "copy" in the
+ * first line, one URI per line after it). So the clipboard is watched instead:
+ * after each change of its owner the data is requested and, if it says "cut",
+ * the URIs are the set of cut files. That covers every way of starting a cut
+ * and every way of ending one: a Copy, a new cut, other text copied, a paste
+ * of the cut files (libfm empties the clipboard then) or another program
+ * taking the clipboard over. A cut that is no longer on the clipboard has no
+ * mark, there is nothing else to clean up. The color is painted by
+ * label_cell_render() like a folder mark and wins over it. */
+extern guint fm_cut_label_rgb; /* app-config.c, 0xRRGGBB */
+
+static GHashTable* cut_paths = NULL; /* FmPath* (own reference) -> itself; NULL = no cut */
+static gint64 cut_set_time = 0; /* when cut_paths was set (monotonic, microseconds) */
+
+static void cut_files_received(GtkClipboard* cb, GtkSelectionData* sel, gpointer user_data)
+{
+    GHashTable* fresh = NULL;
+    gint len = sel ? gtk_selection_data_get_length(sel) : -1;
+
+    g_debug("cut: clipboard data received, %d bytes", len);
+    if (len > 0)
+    {
+        char* text = g_strndup((const char*)gtk_selection_data_get_data(sel), len);
+        char** lines = g_strsplit(text, "\n", -1);
+        char** line;
+
+        g_debug("cut: first line '%s', %u lines", lines[0] ? lines[0] : "(none)", g_strv_length(lines));
+
+        if (lines[0] && strcmp(g_strstrip(lines[0]), "cut") == 0)
+        {
+            fresh = g_hash_table_new_full((GHashFunc)fm_path_hash, (GEqualFunc)fm_path_equal,
+                                          (GDestroyNotify)fm_path_unref, NULL);
+            for (line = lines + 1; *line; line++)
+            {
+                FmPath* path;
+
+                g_strstrip(*line);
+                if (!**line)
+                    continue;
+                path = fm_path_new_for_uri(*line);
+                if (path)
+                    g_hash_table_replace(fresh, path, path); /* the table owns the reference */
+            }
+        }
+        g_strfreev(lines);
+        g_free(text);
+    }
+    if (fresh && g_hash_table_size(fresh) == 0)
+    {
+        g_hash_table_destroy(fresh);
+        fresh = NULL;
+    }
+    g_debug("cut: %u cut file(s) on the clipboard now", fresh ? g_hash_table_size(fresh) : 0);
+    if (!fresh && !cut_paths)
+        return; /* no cut before, none now: nothing to redraw */
+    /* Right after a cut the clipboard briefly reports no files (a few ms later; far
+     * faster than a person could copy something else). That is not a real release, ignore it. */
+    if (!fresh && g_get_monotonic_time() - cut_set_time < 150 * 1000)
+        return;
+    if (cut_paths)
+        g_hash_table_destroy(cut_paths);
+    cut_paths = fresh;
+    cut_set_time = g_get_monotonic_time();
+    fm_config_emit_changed(fm_config, "cut_files"); /* every tab page redraws its labels */
+}
+
+static void cut_request_clipboard(GtkClipboard* cb)
+{
+    gtk_clipboard_request_contents(cb, gdk_atom_intern_static_string("x-special/gnome-copied-files"),
+                                   cut_files_received, NULL);
+}
+
+/* Reading the data of our own clipboard (what libfm put there) disturbs it: right
+ * after the read it was reported as owned by nobody, and pasting into another
+ * pcmanfm window failed. Asking for the list of targets is harmless, and so is
+ * reading what another program put there. So, for our own cuts, the files are
+ * not read back: the actions "Cut", "Copy" and "Paste" (Ctrl+X, Ctrl+C, Ctrl+V,
+ * the menus and the popups all activate GtkActions of these names) are noticed
+ * as they are activated, and the selection of the file view in use is taken
+ * then; the next change of the clipboard, if it is ours, confirms it. */
+static FmTabPage* cut_active_page = NULL; /* the page whose view had the focus or a selection change last; not referenced */
+
+static void cut_note_active_page(FmTabPage* page)
+{
+    cut_active_page = page;
+}
+
+static void cut_forget_page(FmTabPage* page)
+{
+    if (cut_active_page == page)
+        cut_active_page = NULL;
+}
+
+static int cut_pending_kind = 0; /* what was activated last: 0 nothing, 1 Cut, 2 Copy */
+static GHashTable* cut_pending = NULL; /* for a Cut: what was selected, like cut_paths */
+static gint64 cut_pending_time = 0;
+
+static void cut_set_replace(GHashTable* fresh)
+{
+    if (!fresh && !cut_paths)
+        return;
+    if (cut_paths)
+        g_hash_table_destroy(cut_paths);
+    cut_paths = fresh;
+    cut_set_time = g_get_monotonic_time();
+    fm_config_emit_changed(fm_config, "cut_files"); /* every tab page redraws its labels */
+}
+
+static gboolean cut_clear_idle(gpointer data)
+{
+    cut_set_replace(NULL);
+    return FALSE;
+}
+
+/* runs for every GtkAction "activate" of the program, before the handlers */
+static gboolean cut_action_hook(GSignalInvocationHint* hint, guint n, const GValue* params, gpointer data)
+{
+    GtkAction* act = (n > 0 && G_VALUE_HOLDS_OBJECT(&params[0])) ? g_value_get_object(&params[0]) : NULL;
+    const char* name = act ? gtk_action_get_name(act) : NULL;
+
+    if (!name)
+        return TRUE;
+    if (strcmp(name, "Cut") == 0)
+    {
+        FmFolderView* fv = cut_active_page ? fm_tab_page_get_folder_view(cut_active_page) : NULL;
+        FmPathList* sel = fv ? fm_folder_view_dup_selected_file_paths(fv) : NULL;
+
+        if (cut_pending)
+            g_hash_table_destroy(cut_pending);
+        cut_pending = NULL;
+        if (sel)
+        {
+            GList* l;
+
+            cut_pending = g_hash_table_new_full((GHashFunc)fm_path_hash, (GEqualFunc)fm_path_equal,
+                                                (GDestroyNotify)fm_path_unref, NULL);
+            for (l = fm_path_list_peek_head_link(sel); l; l = l->next)
+            {
+                FmPath* path = fm_path_ref((FmPath*)l->data);
+
+                g_hash_table_replace(cut_pending, path, path);
+            }
+            fm_path_list_unref(sel);
+        }
+        cut_pending_kind = 1;
+        cut_pending_time = g_get_monotonic_time();
+        g_debug("cut: action Cut, %u file(s) selected", cut_pending ? g_hash_table_size(cut_pending) : 0);
+    }
+    else if (strcmp(name, "Copy") == 0)
+    {
+        cut_pending_kind = 2;
+        cut_pending_time = g_get_monotonic_time();
+        g_debug("cut: action Copy");
+    }
+    else if (strcmp(name, "Paste") == 0 && cut_paths)
+    {
+        g_debug("cut: action Paste, the cut is over");
+        g_idle_add(cut_clear_idle, NULL); /* libfm empties the clipboard after moving cut files */
+    }
+    return TRUE;
+}
+
+static void cut_targets_received(GtkClipboard* cb, GdkAtom* atoms, gint n, gpointer user_data)
+{
+    gboolean ours = GPOINTER_TO_INT(user_data);
+    GdkAtom gnome = gdk_atom_intern_static_string("x-special/gnome-copied-files");
+    gboolean has_files = FALSE;
+    gint i;
+
+    for (i = 0; i < n; i++)
+        if (atoms[i] == gnome)
+            has_files = TRUE;
+    g_debug("cut: %s clipboard, %d targets, files: %s", ours ? "our" : "foreign", n, has_files ? "yes" : "no");
+    if (ours)
+    {
+        gboolean fresh = cut_pending_kind && g_get_monotonic_time() - cut_pending_time < 3 * G_USEC_PER_SEC;
+
+        if (!has_files || !fresh)
+            return; /* e.g. the same clipboard announced again: nothing new */
+        if (cut_pending_kind == 1 && cut_pending && g_hash_table_size(cut_pending) > 0)
+        {
+            GHashTable* set = cut_pending;
+
+            cut_pending = NULL;
+            cut_set_replace(set);
+        }
+        else /* a Copy, or a Cut without files: whatever was cut is not on the clipboard anymore */
+            cut_set_replace(NULL);
+        cut_pending_kind = 0;
+    }
+    else if (has_files)
+        cut_request_clipboard(cb); /* from another program: its data can be read safely */
+    else
+        cut_set_replace(NULL); /* something else was copied, or nothing is left (n == 0): no cut anymore. When
+                                  there is nothing offered, pasting is not possible here either, so the mark
+                                  would promise something that cannot happen. This is also how a cut that
+                                  another program emptied shows up once the focus is back. */
+}
+
+static void on_cut_clipboard_owner_change(GtkClipboard* cb, GdkEventOwnerChange* ev, gpointer user_data)
+{
+    gboolean ours = gdk_selection_owner_get_for_display(gdk_display_get_default(), GDK_SELECTION_CLIPBOARD) != NULL;
+
+    g_debug("cut: clipboard owner changed, owned by this process: %s", ours ? "yes" : "no");
+    gtk_clipboard_request_targets(cb, cut_targets_received, GINT_TO_POINTER(ours));
+}
+
+/* once, from fm_tab_page_init() */
+static void cut_watch_install(void)
+{
+    static gboolean done = FALSE;
+    GtkClipboard* cb;
+
+    if (done)
+        return;
+    done = TRUE;
+    if (g_getenv("FM_NO_CUT_WATCH")) /* for testing: the watcher is off, nothing touches the clipboard */
+        return;
+    g_type_class_ref(GTK_TYPE_ACTION);
+    g_signal_add_emission_hook(g_signal_lookup("activate", GTK_TYPE_ACTION), 0, cut_action_hook, NULL, NULL);
+    cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    g_signal_connect(cb, "owner-change", G_CALLBACK(on_cut_clipboard_owner_change), NULL);
+    cut_request_clipboard(cb); /* something may have been cut in another program already */
+}
+
+/* A window that does not have the focus shows no cut at all (like Thunar does): the
+ * clipboard changes of other programs only reach us once we have the focus again, so
+ * a cut shown in an unfocused window could be long gone. The windows are asked to
+ * redraw when they gain or lose the focus; the signal is connected the first time
+ * a window draws while there is a cut. */
+#define CUT_WIN_WATCHED "fm-cut-win-watched"
+
+static void on_cut_window_active_changed(GObject* win, GParamSpec* pspec, gpointer user_data)
+{
+    if (cut_paths)
+        fm_config_emit_changed(fm_config, "cut_files"); /* every tab page redraws its labels */
+}
+
+/* 0x01RRGGBB if @path is cut right now and @view is in the active window, else 0 */
+static guint cut_label_rgb(FmPath* path, GtkWidget* view)
+{
+    GtkWidget* top;
+
+    if (!cut_paths || !path || !g_hash_table_contains(cut_paths, path))
+        return 0;
+    top = gtk_widget_get_toplevel(view);
+    if (!GTK_IS_WINDOW(top))
+        return 0;
+    if (!g_object_get_data(G_OBJECT(top), CUT_WIN_WATCHED))
+    {
+        g_object_set_data(G_OBJECT(top), CUT_WIN_WATCHED, GINT_TO_POINTER(1));
+        g_signal_connect(top, "notify::is-active", G_CALLBACK(on_cut_window_active_changed), NULL);
+    }
+    if (!gtk_window_is_active(GTK_WINDOW(top)))
+        return 0;
+    return 0x01000000u | LABEL_MARK_ALSO_SELECTED | (fm_cut_label_rgb & 0xffffff); /* shown on selected rows too */
 }
 
 /* @data: the inner view widget */
@@ -2460,7 +2756,8 @@ static void name_trunc_data_func(GtkCellLayout* layout, GtkCellRenderer* cell,
     /* folder mark: only remembered on the renderer here; it is painted by
        label_cell_render() below. The data function runs right before each row
        is drawn, so the value always belongs to the row about to be rendered. */
-    if (!fm_folder_marks_is_empty())
+    rgb = cut_label_rgb(fm_file_info_get_path(fi), view); /* a cut file wins over its mark */
+    if (!rgb && !fm_folder_marks_is_empty())
         rgb = fm_folder_marks_get(fm_file_info_get_path(fi));
     if (rgb)
         g_object_set_data(G_OBJECT(cell), LABEL_MARK_RGB, GUINT_TO_POINTER(rgb));
@@ -3014,6 +3311,9 @@ static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page)
         gtk_widget_queue_draw(GTK_WIDGET(side));
 }
 #else /* GTK 2: not supported */
+static void cut_watch_install(void) { }
+static void cut_note_active_page(FmTabPage* page) { }
+static void cut_forget_page(FmTabPage* page) { }
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page) { }
 static void side_pane_labels_update(FmTabPage* page) { }
 static void on_side_pane_mode_labels(FmSidePane* sp, FmTabPage* page) { }
@@ -3666,8 +3966,10 @@ static void fm_tab_page_init(FmTabPage *page)
     FmSidePaneMode mode = app_config->side_pane_mode;
 
     name_trunc_install_hooks(); /* once; must run before the first folder view is created */
+    cut_watch_install(); /* once */
     g_signal_connect(app_config, "changed::view_font", G_CALLBACK(on_view_font_changed), page);
     g_signal_connect(app_config, "changed::folder_marks", G_CALLBACK(on_folder_marks_changed), page);
+    g_signal_connect(app_config, "changed::cut_files", G_CALLBACK(on_folder_marks_changed), page); /* same redraw */
     g_signal_connect(app_config, "changed::side_pane_font", G_CALLBACK(on_side_font_changed), page);
     g_signal_connect(app_config, "changed::splitter_pos", G_CALLBACK(on_side_width_changed), page);
     page->side_pane = fm_side_pane_new();

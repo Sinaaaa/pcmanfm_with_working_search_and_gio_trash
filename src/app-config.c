@@ -46,6 +46,7 @@ gint fm_toolbar_icon_size = 0; /* pixel size of the toolbar icons and size butto
 char* fm_tabs_font = NULL; /* font of the tab labels; NULL = the theme's */
 gint fm_tab_height = 0; /* height of the tabs in pixels; 0 = the theme's */
 char* fm_menubar_font = NULL; /* font of the menu titles (File, Edit, ...); NULL = the theme's */
+guint fm_cut_label_rgb = 0x000000; /* label color of files that are cut (waiting to be pasted), 0xRRGGBB */
 
 #include <libfm/fm-gtk.h>
 #include <stdio.h>
@@ -553,6 +554,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     g_free(fm_tabs_font);
     fm_tabs_font = NULL;
     fm_tab_height = 0;
+    fm_cut_label_rgb = 0x000000;
     cfg->splitter_pos = 123; /* width of the side pane, Preferences > Display */
     cfg->max_tab_chars = 32;
     cfg->media_in_new_tab = FALSE;
@@ -787,6 +789,17 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
             fm_location_font = sf[0] ? sf : NULL;
             if (!sf[0])
                 g_free(sf);
+        }
+        sf = g_key_file_get_string(kf, "ui", "cut_label_color", NULL);
+        if (sf)
+        {
+            GdkRGBA rgba;
+
+            if (gdk_rgba_parse(&rgba, sf))
+                fm_cut_label_rgb = (((guint)(rgba.red * 255.0 + 0.5) & 0xff) << 16)
+                                 | (((guint)(rgba.green * 255.0 + 0.5) & 0xff) << 8)
+                                 |  ((guint)(rgba.blue * 255.0 + 0.5) & 0xff);
+            g_free(sf);
         }
         fm_key_file_get_int(kf, "ui", "toolbar_icon_size", &fm_toolbar_icon_size);
         fm_toolbar_icon_size = CLAMP(fm_toolbar_icon_size, 0, 64);
@@ -1319,6 +1332,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         if (fm_location_font && fm_location_font[0])
             g_string_append_printf(buf, "location_font=%s\n", fm_location_font);
         g_string_append_printf(buf, "toolbar_icon_size=%d\n", fm_toolbar_icon_size);
+        g_string_append_printf(buf, "cut_label_color=#%06X\n", fm_cut_label_rgb & 0xffffff);
         if (fm_menubar_font && fm_menubar_font[0])
             g_string_append_printf(buf, "menubar_font=%s\n", fm_menubar_font);
         g_string_append_printf(buf, "media_in_new_tab=%d\n", cfg->media_in_new_tab);
