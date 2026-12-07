@@ -100,6 +100,99 @@ static GOptionEntry opt_entries[] =
 
 static gboolean pcmanfm_run(gint screen_num);
 
+/* ---- leaving without delay ----
+ *
+ * When the last window is closed the main loop ends. What follows (finalizing
+ * libfm) can hang for a long time, typically on a worker thread of the
+ * thumbnailer or a folder loader, so that the process stays after its windows
+ * are gone. Therefore:
+ *  - the single instance socket is closed as soon as the loop ends, so that
+ *    starting pcmanfm again meanwhile starts a new one instead of talking to
+ *    a process that is leaving,
+ *  - a watchdog thread ends the process if the rest of the shutdown has not
+ *    finished within SHUTDOWN_GRACE_MS. The configuration is saved by then.
+ *  - the exception: while a file operation (copy, move, delete, ...) is running,
+ *    closing the last window does not end the loop. It ends when the last
+ *    operation is done, or at once on SIGTERM. */
+#define SHUTDOWN_GRACE_MS 400
+
+static GHashTable* file_ops = NULL;   /* running FmFileOpsJob (not referenced) */
+static gboolean quit_when_idle = FALSE; /* the last window is closed, waiting for file operations */
+
+static void file_ops_changed(void)
+{
+    if (quit_when_idle && (!file_ops || g_hash_table_size(file_ops) == 0))
+    {
+        g_message("pcmanfm: the last file operation is done, quitting");
+        quit_when_idle = FALSE;
+        gtk_main_quit();
+    }
+}
+
+static void file_op_gone(gpointer data, GObject* job) /* finalized without "finished" being seen */
+{
+    g_hash_table_remove(file_ops, job);
+    file_ops_changed();
+}
+
+static gboolean hook_file_op_prepared(GSignalInvocationHint* ihint, guint n,
+                                      const GValue* pv, gpointer data)
+{
+    GObject* job = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+
+    if (job && !g_hash_table_contains(file_ops, job))
+    {
+        g_hash_table_add(file_ops, job);
+        g_object_weak_ref(job, file_op_gone, NULL);
+    }
+    return TRUE;
+}
+
+static gboolean hook_file_op_finished(GSignalInvocationHint* ihint, guint n,
+                                      const GValue* pv, gpointer data)
+{
+    GObject* job = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+
+    if (job && g_hash_table_contains(file_ops, job)) /* any other kind of job is not of interest */
+    {
+        g_object_weak_unref(job, file_op_gone, NULL);
+        g_hash_table_remove(file_ops, job);
+        file_ops_changed();
+    }
+    return TRUE;
+}
+
+static void install_file_ops_watch(void)
+{
+    guint id;
+
+    file_ops = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_type_class_ref(fm_file_ops_job_get_type());
+    g_type_class_ref(FM_TYPE_JOB);
+    id = g_signal_lookup("prepared", fm_file_ops_job_get_type());
+    if (id)
+        g_signal_add_emission_hook(id, 0, hook_file_op_prepared, NULL, NULL);
+    id = g_signal_lookup("finished", FM_TYPE_JOB);
+    if (id)
+        g_signal_add_emission_hook(id, 0, hook_file_op_finished, NULL, NULL);
+}
+
+static gpointer exit_watchdog(gpointer data)
+{
+    g_usleep(SHUTDOWN_GRACE_MS * 1000);
+    g_printerr("pcmanfm: shutting down took too long, exiting now\n");
+    _exit(0);
+    return NULL;
+}
+
+static void start_exit_watchdog(void)
+{
+    GThread* t = g_thread_new("pcmanfm-exit", exit_watchdog, NULL);
+
+    g_thread_unref(t);
+}
+
+
 /* it's not safe to call gtk+ functions in unix signal handler
  * since the process is interrupted here and the state of gtk+ is unpredictable. */
 static void unix_signal_handler(int sig_num)
@@ -253,6 +346,7 @@ int main(int argc, char** argv)
     config = fm_app_config_new(); /* this automatically load libfm config file. */
 
     fm_gtk_init(config);
+    install_file_ops_watch();
 
 #if FM_CHECK_VERSION(1, 2, 0)
     /* register our modules */
@@ -287,12 +381,14 @@ int main(int argc, char** argv)
         GDK_THREADS_LEAVE();
 #endif
 
+        single_inst_finalize(&inst); /* a new pcmanfm must not talk to a process that is leaving */
         if(save_config_idle)
         {
             pcmanfm_save_config(TRUE);
             g_source_remove(save_config_idle);
             save_config_idle = 0;
         }
+        start_exit_watchdog(); /* from here on, hanging is not allowed */
         fm_volume_manager_finalize();
     }
 
@@ -511,6 +607,7 @@ gboolean pcmanfm_run(gint screen_num)
 void pcmanfm_ref()
 {
     ++n_pcmanfm_ref;
+    quit_when_idle = FALSE; /* a window was opened while we waited to quit */
     /* g_debug("ref: %d", n_pcmanfm_ref); */
 }
 
@@ -522,7 +619,16 @@ void pcmanfm_unref()
     --n_pcmanfm_ref;
     /* g_debug("unref: %d, daemon_mode=%d, desktop_running=%d", n_pcmanfm_ref, daemon_mode, desktop_running); */
     if( 0 == n_pcmanfm_ref )
-        gtk_main_quit();
+    {
+        if (file_ops && g_hash_table_size(file_ops) > 0)
+        {
+            quit_when_idle = TRUE; /* file_ops_changed() quits when the last one is done */
+            g_message("pcmanfm: all windows are closed, waiting for %u file operation(s) to finish",
+                      g_hash_table_size(file_ops));
+        }
+        else
+            gtk_main_quit();
+    }
 }
 
 static void move_window_to_desktop(FmMainWin* win, FmDesktop* desktop)
