@@ -106,6 +106,7 @@ static guint zoom_desired(FmTabPage* page, FmStandardViewMode mode);
 static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size);
 static void zoom_set_model(FmTabPage* page, FmFolderView* fv, FmFolderModel* model);
 static void name_trunc_update(FmTabPage* page); /* shortened names at zoom level S */
+static gboolean labels_for_new_view = FALSE; /* set while zoom_regenerate() updates the labels of a view it has just made */
 static void view_labels_update(FmTabPage* page); /* font + shortened names of the file view labels */
 static void on_view_font_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_folder_marks_changed(FmAppConfig* cfg, FmTabPage* page);
@@ -324,8 +325,7 @@ void fm_dnd_log(const char* fmt, ...)
  *     activate or select anything,
  *  2. removes drag highlights,
  *  3. lays the view out again and repaints it, and updates the hover state.
- * It runs 150 ms after the drag ends and, if the window lost the focus
- * meanwhile (a drop onto another program), once more when the focus is back.
+ * It runs 150 ms after the drag ends.
  * Step 1 is skipped only if a new drag is open. The pointer's reported button
  * state is deliberately NOT consulted: after a broken drag it can be the stale
  * thing itself, and a refresh 150 ms after drag-end cannot race a real click.
@@ -437,66 +437,8 @@ static void drop_soft_refresh(FmTabPage* page)
         drop_refresh_hover(inner, bin, ptr);
 }
 
-/* Second trigger: the window getting the focus back. A drop onto another
- * program leaves our window unfocused, and the stale pointer state is cleared
- * when the pointer comes back. State per page: 1 = a drag ended, waiting for
- * the window to lose the focus; 2 = it has lost it, refresh when it is back.
- * A window that never loses the focus within DROP_FOCUS_WINDOW_S of the drag
- * (a drag inside the window) is left alone. The refresh runs inside the
- * focus-in notification, i.e. before the click that may have caused it is
- * processed, so it cannot cut into that click. */
-#define DROP_FOCUS_STATE_KEY "fm-drop-focus-state"
-#define DROP_FOCUS_TIME_KEY  "fm-drop-focus-time"
-#define DROP_FOCUS_TOP_KEY   "fm-drop-focus-top"
-#define DROP_FOCUS_WINDOW_S  60
-
-static void on_drop_top_active(GObject* top, GParamSpec* pspec, FmTabPage* page)
-{
-    gint state = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY));
-    gboolean active = gtk_window_is_active(GTK_WINDOW(top));
-    gsize t = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(page), DROP_FOCUS_TIME_KEY));
-
-    if (!state)
-        return;
-    if (!active)
-    {
-        if (state == 1 && g_get_monotonic_time() / G_USEC_PER_SEC - (gint64)t <= DROP_FOCUS_WINDOW_S)
-        {
-            g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, GINT_TO_POINTER(2));
-            DND_LOG("view refresh: window lost the focus after a drag, refreshing when it is back");
-        }
-        else
-            g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, NULL);
-        return;
-    }
-    if (state != 2)
-        return;
-    g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, NULL);
-    if (!fm_drop_rebuild)
-        return;
-    DND_LOG("view refresh: window has the focus back");
-    drop_refresh_now(page);
-}
-
-/* called at every drag-end of a view of this page */
-static void drop_focus_arm(FmTabPage* page)
-{
-    GtkWidget* top = gtk_widget_get_toplevel(GTK_WIDGET(page));
-
-    if (!GTK_IS_WINDOW(top))
-        return;
-    g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, GINT_TO_POINTER(1));
-    g_object_set_data(G_OBJECT(page), DROP_FOCUS_TIME_KEY,
-                      GSIZE_TO_POINTER((gsize)(g_get_monotonic_time() / G_USEC_PER_SEC)));
-    if (g_object_get_data(G_OBJECT(page), DROP_FOCUS_TOP_KEY) == top)
-        return; /* connected already */
-    g_object_set_data(G_OBJECT(page), DROP_FOCUS_TOP_KEY, top); /* a tab moved to another window gets connected again */
-    g_signal_connect_object(top, "notify::is-active", G_CALLBACK(on_drop_top_active), page, 0);
-}
-
 #else
 static void drop_soft_refresh(FmTabPage* page) { } /* needs GTK 3.20 (GdkSeat) */
-static void drop_focus_arm(FmTabPage* page) { }
 #endif
 
 /* what a refresh is: rebuild the view widget (keeping the thumbnails), or only
@@ -518,7 +460,15 @@ static void drop_refresh_now(FmTabPage* page)
     DND_LOG("view rebuild: new view widget (mode %d, size %u), thumbnails kept",
             (int)mode, zoom_desired(page, mode));
     /* same rebuild as a zoom change, but with the current size */
-    zoom_regenerate(page, mode, zoom_desired(page, mode));
+    {
+        gint64 t0 = g_get_monotonic_time();
+
+        zoom_regenerate(page, mode, zoom_desired(page, mode));
+        DND_LOG("view rebuild: took %.0f ms, %d rows",
+                (g_get_monotonic_time() - t0) / 1000.0,
+                page->folder_view && fm_folder_view_get_model(page->folder_view)
+                ? gtk_tree_model_iter_n_children(GTK_TREE_MODEL(fm_folder_view_get_model(page->folder_view)), NULL) : 0);
+    }
 }
 
 static gboolean drop_rebuild_idle(gpointer data)
@@ -540,7 +490,6 @@ static void schedule_drop_rebuild(FmTabPage* page)
 
     if (!fm_drop_rebuild)
         return; /* switched off in Preferences > Advanced: nothing is refreshed after a drag and drop */
-    drop_focus_arm(page);
     if (g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY))
         return; /* already scheduled */
     id = g_timeout_add(150, drop_rebuild_idle, page);
@@ -1305,6 +1254,33 @@ static gboolean dnd_hook_drag_end(GSignalInvocationHint* ihint, guint n,
     return TRUE;
 }
 
+/* where the pointer is during a drag: logged when the widget under it changes,
+ * and on every drag-leave (a leave that never comes leaves the target with
+ * the state of the last drag) */
+static gboolean dnd_hook_drag_motion(GSignalInvocationHint* ihint, guint n,
+                                     const GValue* pv, gpointer data)
+{
+    static GtkWidget* last = NULL;
+    GtkWidget* w = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+
+    if (w != last)
+    {
+        DND_LOG("drag-motion now over %s %p (toplevel %p)", w ? G_OBJECT_TYPE_NAME(w) : "-",
+                (void*)w, w ? (void*)gtk_widget_get_toplevel(w) : NULL);
+        last = w; /* only compared, never used as a widget */
+    }
+    return TRUE;
+}
+
+static gboolean dnd_hook_drag_leave(GSignalInvocationHint* ihint, guint n,
+                                    const GValue* pv, gpointer data)
+{
+    GtkWidget* w = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+
+    DND_LOG("drag-leave from %s %p", w ? G_OBJECT_TYPE_NAME(w) : "-", (void*)w);
+    return TRUE;
+}
+
 static gboolean dnd_hook_drag_failed(GSignalInvocationHint* ihint, guint n,
                                      const GValue* pv, gpointer data)
 {
@@ -1385,6 +1361,10 @@ static void dnd_install_hooks(void)
                                dnd_hook_drag_end, NULL, NULL);
     g_signal_add_emission_hook(g_signal_lookup("drag-failed", widget_type), 0,
                                dnd_hook_drag_failed, NULL, NULL);
+    g_signal_add_emission_hook(g_signal_lookup("drag-motion", widget_type), 0,
+                               dnd_hook_drag_motion, NULL, NULL);
+    g_signal_add_emission_hook(g_signal_lookup("drag-leave", widget_type), 0,
+                               dnd_hook_drag_leave, NULL, NULL);
     g_signal_add_emission_hook(g_signal_lookup("drag-data-get", widget_type), 0,
                                dnd_hook_drag_data_get, NULL, NULL);
     g_signal_add_emission_hook(g_signal_lookup("drag-drop", widget_type), 0,
@@ -3268,7 +3248,12 @@ static void view_font_apply(FmTabPage* page)
                                    GTK_STYLE_PROVIDER(view_font_provider),
                                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     if (view_font_loaded) /* a custom font: the rows were measured with the old one */
-        name_trunc_refresh_rows(inner);
+    {
+        if (labels_for_new_view) /* a new view has measured nothing yet: re-layout is enough, no signal for every row */
+            gtk_widget_queue_resize(inner);
+        else
+            name_trunc_refresh_rows(inner);
+    }
 }
 
 /* "changed::view_font" of app_config, connected per page */
@@ -3567,6 +3552,8 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
     g_slist_free(cols);
 #endif
 
+    gint64 tm0 = g_get_monotonic_time(), tm1, tm2, tm3, tm4;
+
     g_debug("zoom: rebuilding the view, icon size %u (global value %u)", size, saved);
     g_object_set_data(G_OBJECT(page), THUMB_BATCH_KEY, NULL);
     zoom_global_set(mode, size);   /* read by the view while it is created */
@@ -3575,7 +3562,11 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
      * thumbnail one) and libfm throws away and reloads every thumbnail, twice. */
     zoom_global_set(tmp, size);
     fm_standard_view_set_mode(sv, tmp);
+    tm1 = g_get_monotonic_time();
     fm_standard_view_set_mode(sv, mode);
+    tm2 = g_get_monotonic_time();
+    DND_LOG("zoom: temp mode %d took %.0f ms, back to mode %d took %.0f ms",
+            (int)tmp, (tm1 - tm0) / 1000.0, (int)mode, (tm2 - tm1) / 1000.0);
     zoom_global_set(tmp, saved_tmp);
     zoom_global_set(mode, saved);  /* back, and the other views are not told */
 
@@ -3594,9 +3585,15 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
         fm_folder_model_set_icon_size(model, size);
     g_object_set_data(G_OBJECT(page), ZOOM_APPLIED_KEY, GUINT_TO_POINTER(size));
     g_object_set_data(G_OBJECT(page), ZOOM_MODE_KEY, GINT_TO_POINTER((gint)mode + 1));
+    tm3 = g_get_monotonic_time();
+    labels_for_new_view = TRUE;
     view_labels_update(page); /* before thumb_batch_start(): the row updates must reach the view */
+    labels_for_new_view = FALSE;
+    tm4 = g_get_monotonic_time();
     thumb_batch_start(page);
     veil_touch(page); /* startup veil: the view was rebuilt, wait for it to settle */
+    DND_LOG("zoom: columns+icon size %.0f ms, labels %.0f ms, thumb batch+veil %.0f ms",
+            (tm3 - tm2) / 1000.0, (tm4 - tm3) / 1000.0, (g_get_monotonic_time() - tm4) / 1000.0);
 }
 
 /* Make the view show its folder with the size it should have. Cheap if it
