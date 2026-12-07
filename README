@@ -4,7 +4,7 @@ pacman -S libfm-gtk3 libfm intltool
 
 After git cloning, cd into the pcmanfm_with_working_search_and_gio_trash folder & then run:
 ./autogen.sh
-./configure --prefix=/usr/local --with-gtk=3                 (gtk 2 & whatever else is not really supported by this fork)
+./configure --prefix=/usr/local --with-gtk=3          (gtk 2 & whatever else is not really supported by this fork)
 make -j"$(nproc)"
 sudo make install
 
