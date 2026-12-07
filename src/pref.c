@@ -1024,9 +1024,9 @@ static void init_drop_rebuild_row(GtkBuilder* builder)
     gtk_box_pack_start(GTK_BOX(box), full, FALSE, FALSE, 0);
 
     g_signal_connect(btn, "toggled", G_CALLBACK(on_drop_rebuild_toggled), full);
-    complete = gtk_check_button_new_with_mnemonic(_("Finish a drop that the system _cancelled with an error"));
-    gtk_widget_set_tooltip_text(complete, _("Sometimes a drop onto another file manager window is cancelled "
-                                            "by the system and nothing happens. With this on, the dragged "
+    complete = gtk_check_button_new_with_mnemonic(_("Finish a drop that was not _accepted"));
+    gtk_widget_set_tooltip_text(complete, _("Sometimes a drop onto another file manager window is not accepted "
+                                            "and nothing happens. With this on, the dragged "
                                             "files are moved (same file system) or copied (else) into the "
                                             "folder shown in the window under the pointer. Never into a "
                                             "folder icon. Can be undone with Ctrl+Z."));

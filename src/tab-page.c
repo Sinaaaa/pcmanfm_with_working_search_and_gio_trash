@@ -347,7 +347,7 @@ static void drop_refresh_now(FmTabPage* page);
 static GtkWidget* dnd_target_view = NULL;
 static gboolean dnd_target_inside = FALSE;     /* the last thing seen of the pointer was a motion over it */
 static gboolean dnd_end_without_drop = FALSE;
-static gboolean dnd_failed_with_error = FALSE; /* drag-failed said "error", not "user cancelled" or "no target" */
+static gboolean dnd_failed_with_error = FALSE; /* drag-failed said "error" (Wayland) or "no target" (X11): nobody took the drop. Not "user cancelled" (Escape) */
 extern gboolean fm_drop_complete_failed;       /* app-config.c: Preferences > Advanced */
 
 static void dnd_target_view_set(GtkWidget* w)
@@ -528,12 +528,12 @@ static gboolean widget_in_views(GtkWidget* w, FmTabPage* page)
     return FALSE;
 }
 
-/* The system (the compositor, under Wayland) sometimes cancels a drop that was
- * hovering over one of our own file views with an error, and nothing happens.
+/* Sometimes a drop that was hovering over one of our own file views is not taken
+ * by anybody (Wayland: cancelled with an error, X11: "no target"), and nothing happens.
  * We know the files (the selection of the source view, which a drag does not
  * touch) and where the pointer was (the last file view it moved over, and no
  * drag-leave after that), so the drop is done here. Only for an error: a drag
- * the user cancelled (Escape) or dropped outside of every file view is left alone.
+ * the user aborted with Escape, or dropped outside of every file view, is left alone.
  *  - the destination is the folder the target view shows, never a folder icon
  *    under the pointer (there is no way to ask the view which item that was),
  *  - move if everything is on the destination's file system, else copy, which
@@ -1384,8 +1384,9 @@ static gboolean dnd_hook_drag_motion(GSignalInvocationHint* ihint, guint n,
 {
     static GtkWidget* last = NULL;
     GtkWidget* w = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+    FmTabPage* tp = w ? (FmTabPage*)gtk_widget_get_ancestor(w, FM_TYPE_TAB_PAGE) : NULL;
 
-    if (w && gtk_widget_get_ancestor(w, FM_TYPE_TAB_PAGE)) /* a view, not the notebook around it */
+    if (tp && tp->views && widget_in_views(w, tp)) /* a file view: not the notebook around it, not the side pane */
     {
         dnd_target_view_set(w);
         dnd_target_inside = TRUE;
@@ -1417,7 +1418,8 @@ static gboolean dnd_hook_drag_failed(GSignalInvocationHint* ihint, guint n,
 
     DND_LOG("drag-failed: ctx %p, result %d (0 success, 1 no target, 2 user cancelled, 3 timeout, 4 grab broken, 5 error)",
             (void*)ctx, n > 2 ? g_value_get_enum(&pv[2]) : -1);
-    dnd_failed_with_error = (n > 2 && g_value_get_enum(&pv[2]) == GTK_DRAG_RESULT_ERROR);
+    dnd_failed_with_error = (n > 2 && (g_value_get_enum(&pv[2]) == GTK_DRAG_RESULT_ERROR
+                                       || g_value_get_enum(&pv[2]) == GTK_DRAG_RESULT_NO_TARGET));
     return TRUE;
 }
 
