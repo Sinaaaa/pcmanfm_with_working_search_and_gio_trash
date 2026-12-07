@@ -962,17 +962,24 @@ static void init_startup_veil_row(GtkBuilder* builder)
 
 /* ---- view refresh after drag and drop (Advanced tab) ---- */
 extern gboolean fm_drop_rebuild;       /* app-config.c */
+extern gboolean fm_drop_rebuild_full;  /* app-config.c */
 
-static void on_drop_rebuild_toggled(GtkToggleButton* btn, gpointer unused)
+static void on_drop_rebuild_toggled(GtkToggleButton* btn, gpointer full_btn)
 {
     fm_drop_rebuild = gtk_toggle_button_get_active(btn);
+    gtk_widget_set_sensitive(GTK_WIDGET(full_btn), fm_drop_rebuild);
+}
+
+static void on_drop_rebuild_full_toggled(GtkToggleButton* btn, gpointer unused)
+{
+    fm_drop_rebuild_full = gtk_toggle_button_get_active(btn);
 }
 
 /* "[x] Refresh the file view after a drag and drop" */
 static void init_drop_rebuild_row(GtkBuilder* builder)
 {
     GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
-    GtkWidget *box = NULL, *btn;
+    GtkWidget *box = NULL, *btn, *full;
     int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
 
     for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
@@ -997,10 +1004,22 @@ static void init_drop_rebuild_row(GtkBuilder* builder)
                                        "again. Thumbnails are not reloaded. When this is off, nothing "
                                        "is done after a drag and drop."));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), fm_drop_rebuild);
-    g_signal_connect(btn, "toggled", G_CALLBACK(on_drop_rebuild_toggled), NULL);
     gtk_widget_set_margin_top(btn, 6);
     gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
+
+    full = gtk_check_button_new_with_mnemonic(_("Make a _new view instead of a light refresh (keeps thumbnails)"));
+    gtk_widget_set_tooltip_text(full, _("After a drag and drop a new file view is created at the same icon "
+                                        "size. Thumbnails are kept. When this is off, only a light refresh "
+                                        "is done, which may not clear all glitches."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(full), fm_drop_rebuild_full);
+    gtk_widget_set_sensitive(full, fm_drop_rebuild);
+    gtk_widget_set_margin_start(full, 24);
+    g_signal_connect(full, "toggled", G_CALLBACK(on_drop_rebuild_full_toggled), NULL);
+    gtk_box_pack_start(GTK_BOX(box), full, FALSE, FALSE, 0);
+
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_drop_rebuild_toggled), full);
     gtk_widget_show_all(btn);
+    gtk_widget_show_all(full);
 }
 
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */

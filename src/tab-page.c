@@ -314,19 +314,22 @@ void fm_dnd_log(const char* fmt, ...)
  * shows as ghost selection boxes and files getting selected while the mouse is
  * merely clicked or moved.
  *
- * The refresh is soft: the view widget, its renderers, the model and the
- * thumbnails are NOT touched (no mode switch, no thumb_batch_start(), no icon
- * size change). It
+ * Two ways, chosen by fm_drop_rebuild_full (Preferences > Advanced, key
+ * drop_rebuild_view):
+ *  - rebuild: a new view widget is made the way a zoom change does it, at the
+ *    same icon size. The model is not touched, so the thumbnails stay.
+ *  - light refresh: the view widget stays as it is. It
  *  1. ends a pending button press / rubber band by delivering button-release
  *     events to the view, positioned outside of it so that they cannot
  *     activate or select anything,
  *  2. removes drag highlights,
  *  3. lays the view out again and repaints it, and updates the hover state.
- * Step 1 is skipped when a button is physically held, or a drag is still
- * open, so that a new action of the user is never disturbed.
- * The old full rebuild (the way a zoom change does it) can be switched back on
- * with "drop_rebuild_full=1" in the [ui] group of the profile; there is no
- * item limit for either.
+ * It runs 150 ms after the drag ends and, if the window lost the focus
+ * meanwhile (a drop onto another program), once more when the focus is back.
+ * Step 1 is skipped only if a new drag is open. The pointer's reported button
+ * state is deliberately NOT consulted: after a broken drag it can be the stale
+ * thing itself, and a refresh 150 ms after drag-end cannot race a real click.
+ * There is no item limit for either.
  */
 
 #define DROP_REBUILD_KEY   "fm-drop-rebuild-id"
@@ -336,6 +339,7 @@ extern gboolean fm_drop_rebuild;       /* app-config.c: Preferences > Advanced *
 extern gboolean fm_drop_rebuild_full;  /* app-config.c: hidden key drop_rebuild_full */
 
 static GdkDragContext* dnd_active; /* see "drag and drop that cannot get stuck" below */
+static void drop_refresh_now(FmTabPage* page);
 
 #if GTK_CHECK_VERSION(3, 20, 0)
 static GtkWidget* view_inner_widget(FmTabPage* page);
@@ -356,16 +360,6 @@ static GdkWindow* drop_view_bin_window(GtkWidget* inner)
         bin = kids->data;
     g_list_free(kids);
     return bin ? bin : win;
-}
-
-/* buttons the pointer really holds down right now */
-static GdkModifierType drop_pointer_buttons(GdkWindow* win, GdkDevice* ptr)
-{
-    GdkModifierType mask = 0;
-
-    gdk_window_get_device_position(win, ptr, NULL, NULL, &mask);
-    return mask & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK
-                   | GDK_BUTTON4_MASK | GDK_BUTTON5_MASK);
 }
 
 static void drop_release_buttons(GtkWidget* inner, GdkWindow* bin, GdkDevice* ptr)
@@ -425,51 +419,118 @@ static void drop_soft_refresh(FmTabPage* page)
     seat = gdk_display_get_default_seat(gtk_widget_get_display(inner));
     ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
 
-    if (bin && ptr && !dnd_active && drop_pointer_buttons(bin, ptr) == 0)
+    if (bin && ptr && !dnd_active)
     {
-        DND_LOG("view refresh: releasing stale button state");
+        DND_LOG("view refresh: releasing stale button state on %s %p",
+                G_OBJECT_TYPE_NAME(inner), (void*)inner);
         drop_release_buttons(inner, bin, ptr);
     }
     else
         DND_LOG("view refresh: button state left alone (%s)",
-                dnd_active ? "a drag is open" : (ptr ? "a button is held" : "no pointer"));
+                dnd_active ? "a drag is open" : (bin ? "no pointer" : "no bin window"));
     gtk_drag_unhighlight(inner);
     if (GTK_IS_TREE_VIEW(inner))
         gtk_tree_view_set_drag_dest_row(GTK_TREE_VIEW(inner), NULL, GTK_TREE_VIEW_DROP_BEFORE);
     gtk_widget_queue_resize(inner);   /* layout again, from the cached row sizes */
     gtk_widget_queue_draw(inner);
-    if (bin && ptr && !dnd_active && drop_pointer_buttons(bin, ptr) == 0)
+    if (bin && ptr && !dnd_active)
         drop_refresh_hover(inner, bin, ptr);
+}
+
+/* Second trigger: the window getting the focus back. A drop onto another
+ * program leaves our window unfocused, and the stale pointer state is cleared
+ * when the pointer comes back. State per page: 1 = a drag ended, waiting for
+ * the window to lose the focus; 2 = it has lost it, refresh when it is back.
+ * A window that never loses the focus within DROP_FOCUS_WINDOW_S of the drag
+ * (a drag inside the window) is left alone. The refresh runs inside the
+ * focus-in notification, i.e. before the click that may have caused it is
+ * processed, so it cannot cut into that click. */
+#define DROP_FOCUS_STATE_KEY "fm-drop-focus-state"
+#define DROP_FOCUS_TIME_KEY  "fm-drop-focus-time"
+#define DROP_FOCUS_TOP_KEY   "fm-drop-focus-top"
+#define DROP_FOCUS_WINDOW_S  60
+
+static void on_drop_top_active(GObject* top, GParamSpec* pspec, FmTabPage* page)
+{
+    gint state = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY));
+    gboolean active = gtk_window_is_active(GTK_WINDOW(top));
+    gsize t = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(page), DROP_FOCUS_TIME_KEY));
+
+    if (!state)
+        return;
+    if (!active)
+    {
+        if (state == 1 && g_get_monotonic_time() / G_USEC_PER_SEC - (gint64)t <= DROP_FOCUS_WINDOW_S)
+        {
+            g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, GINT_TO_POINTER(2));
+            DND_LOG("view refresh: window lost the focus after a drag, refreshing when it is back");
+        }
+        else
+            g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, NULL);
+        return;
+    }
+    if (state != 2)
+        return;
+    g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, NULL);
+    if (!fm_drop_rebuild)
+        return;
+    DND_LOG("view refresh: window has the focus back");
+    drop_refresh_now(page);
+}
+
+/* called at every drag-end of a view of this page */
+static void drop_focus_arm(FmTabPage* page)
+{
+    GtkWidget* top = gtk_widget_get_toplevel(GTK_WIDGET(page));
+
+    if (!GTK_IS_WINDOW(top))
+        return;
+    g_object_set_data(G_OBJECT(page), DROP_FOCUS_STATE_KEY, GINT_TO_POINTER(1));
+    g_object_set_data(G_OBJECT(page), DROP_FOCUS_TIME_KEY,
+                      GSIZE_TO_POINTER((gsize)(g_get_monotonic_time() / G_USEC_PER_SEC)));
+    if (g_object_get_data(G_OBJECT(page), DROP_FOCUS_TOP_KEY) == top)
+        return; /* connected already */
+    g_object_set_data(G_OBJECT(page), DROP_FOCUS_TOP_KEY, top); /* a tab moved to another window gets connected again */
+    g_signal_connect_object(top, "notify::is-active", G_CALLBACK(on_drop_top_active), page, 0);
 }
 
 #else
 static void drop_soft_refresh(FmTabPage* page) { } /* needs GTK 3.20 (GdkSeat) */
+static void drop_focus_arm(FmTabPage* page) { }
 #endif
+
+/* what a refresh is: rebuild the view widget (keeping the thumbnails), or only
+ * the light refresh */
+static void drop_refresh_now(FmTabPage* page)
+{
+    FmStandardViewMode mode;
+
+    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
+        return;
+    if (!fm_drop_rebuild_full)
+    {
+        drop_soft_refresh(page);
+        return;
+    }
+    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
+    if (zoom_global_get(mode) == 0)
+        return; /* mode has no zoom level - nothing to rebuild with */
+    DND_LOG("view rebuild: new view widget (mode %d, size %u), thumbnails kept",
+            (int)mode, zoom_desired(page, mode));
+    /* same rebuild as a zoom change, but with the current size */
+    zoom_regenerate(page, mode, zoom_desired(page, mode));
+}
 
 static gboolean drop_rebuild_idle(gpointer data)
 {
     FmTabPage* page = data;
-    FmStandardViewMode mode;
 
     g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, NULL); /* un-debounce */
     if (g_source_is_destroyed(g_main_current_source()))
         return FALSE;
     if (!fm_drop_rebuild) /* switched off while it was waiting */
         return FALSE;
-    if (!page->folder_view || !FM_IS_STANDARD_VIEW(page->folder_view))
-        return FALSE;
-    if (!fm_drop_rebuild_full)
-    {
-        drop_soft_refresh(page);
-        return FALSE;
-    }
-    mode = fm_standard_view_get_mode(FM_STANDARD_VIEW(page->folder_view));
-    if (zoom_global_get(mode) == 0)
-        return FALSE; /* mode has no zoom level - nothing to rebuild with */
-    DND_LOG("view rebuild: full rebuild (mode %d, size %u)",
-            (int)mode, zoom_desired(page, mode));
-    /* same rebuild as a zoom change, but with the current size */
-    zoom_regenerate(page, mode, zoom_desired(page, mode));
+    drop_refresh_now(page);
     return FALSE;
 }
 
@@ -479,6 +540,7 @@ static void schedule_drop_rebuild(FmTabPage* page)
 
     if (!fm_drop_rebuild)
         return; /* switched off in Preferences > Advanced: nothing is refreshed after a drag and drop */
+    drop_focus_arm(page);
     if (g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY))
         return; /* already scheduled */
     id = g_timeout_add(150, drop_rebuild_idle, page);
@@ -3486,6 +3548,7 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
     FmStandardView* sv = FM_STANDARD_VIEW(page->folder_view);
     FmStandardViewMode tmp = (mode == FM_FV_LIST_VIEW) ? FM_FV_COMPACT_VIEW : FM_FV_LIST_VIEW;
     guint saved = zoom_global_get(mode);
+    guint saved_tmp = zoom_global_get(tmp);
     FmFolderModel* model;
 #if FM_CHECK_VERSION(1, 2, 0)
     GSList *cols, *l, *col_list = NULL;
@@ -3507,8 +3570,13 @@ static void zoom_regenerate(FmTabPage* page, FmStandardViewMode mode, guint size
     g_debug("zoom: rebuilding the view, icon size %u (global value %u)", size, saved);
     g_object_set_data(G_OBJECT(page), THUMB_BATCH_KEY, NULL);
     zoom_global_set(mode, size);   /* read by the view while it is created */
+    /* The temporary mode gets the same size. Otherwise the model sees its icon
+     * size change (list and compact use the small size, not the big or the
+     * thumbnail one) and libfm throws away and reloads every thumbnail, twice. */
+    zoom_global_set(tmp, size);
     fm_standard_view_set_mode(sv, tmp);
     fm_standard_view_set_mode(sv, mode);
+    zoom_global_set(tmp, saved_tmp);
     zoom_global_set(mode, saved);  /* back, and the other views are not told */
 
 #if FM_CHECK_VERSION(1, 2, 0)
