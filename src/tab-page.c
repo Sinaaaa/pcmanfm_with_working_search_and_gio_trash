@@ -501,6 +501,8 @@ static gboolean drop_rebuild_idle(gpointer data)
         return FALSE;
     if (!fm_drop_rebuild) /* switched off while it was waiting */
         return FALSE;
+    if (!gtk_widget_get_realized(GTK_WIDGET(page))) /* closed meanwhile */
+        return FALSE;
     drop_refresh_now(page);
     return FALSE;
 }
@@ -513,7 +515,8 @@ static void schedule_drop_rebuild(FmTabPage* page)
         return; /* switched off in Preferences > Advanced: nothing is refreshed after a drag and drop */
     if (g_object_get_data(G_OBJECT(page), DROP_REBUILD_KEY))
         return; /* already scheduled */
-    id = g_timeout_add(150, drop_rebuild_idle, page);
+    id = g_timeout_add_full(G_PRIORITY_DEFAULT, 150, drop_rebuild_idle,
+                            g_object_ref(page), g_object_unref); /* the page stays valid until it fires */
     g_object_set_data(G_OBJECT(page), DROP_REBUILD_KEY, GUINT_TO_POINTER(id));
 }
 
@@ -634,6 +637,16 @@ static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* 
         return;
     */
     schedule_drop_rebuild(page);
+    if (dnd_target_view) /* the other end of the drag: its view can be as confused as this one */
+    {
+        FmTabPage* target = (FmTabPage*)gtk_widget_get_ancestor(dnd_target_view, FM_TYPE_TAB_PAGE);
+
+        if (target && target != page)
+        {
+            DND_LOG("view drag-end handler: the target page %p is refreshed too", (void*)target);
+            schedule_drop_rebuild(target);
+        }
+    }
     if (fm_drop_complete_failed && dnd_end_without_drop && dnd_failed_with_error
         && dnd_target_view && dnd_target_inside)
         complete_failed_drop(widget);
