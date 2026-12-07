@@ -963,11 +963,17 @@ static void init_startup_veil_row(GtkBuilder* builder)
 /* ---- view refresh after drag and drop (Advanced tab) ---- */
 extern gboolean fm_drop_rebuild;       /* app-config.c */
 extern gboolean fm_drop_rebuild_full;  /* app-config.c */
+extern gboolean fm_drop_complete_failed; /* app-config.c */
 
 static void on_drop_rebuild_toggled(GtkToggleButton* btn, gpointer full_btn)
 {
     fm_drop_rebuild = gtk_toggle_button_get_active(btn);
     gtk_widget_set_sensitive(GTK_WIDGET(full_btn), fm_drop_rebuild);
+}
+
+static void on_drop_complete_toggled(GtkToggleButton* btn, gpointer unused)
+{
+    fm_drop_complete_failed = gtk_toggle_button_get_active(btn);
 }
 
 static void on_drop_rebuild_full_toggled(GtkToggleButton* btn, gpointer unused)
@@ -979,7 +985,7 @@ static void on_drop_rebuild_full_toggled(GtkToggleButton* btn, gpointer unused)
 static void init_drop_rebuild_row(GtkBuilder* builder)
 {
     GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
-    GtkWidget *box = NULL, *btn, *full;
+    GtkWidget *box = NULL, *btn, *full, *complete;
     int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
 
     for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
@@ -1018,8 +1024,20 @@ static void init_drop_rebuild_row(GtkBuilder* builder)
     gtk_box_pack_start(GTK_BOX(box), full, FALSE, FALSE, 0);
 
     g_signal_connect(btn, "toggled", G_CALLBACK(on_drop_rebuild_toggled), full);
+    complete = gtk_check_button_new_with_mnemonic(_("Finish a drop that the system _cancelled with an error"));
+    gtk_widget_set_tooltip_text(complete, _("Sometimes a drop onto another file manager window is cancelled "
+                                            "by the system and nothing happens. With this on, the dragged "
+                                            "files are moved (same file system) or copied (else) into the "
+                                            "folder shown in the window under the pointer. Never into a "
+                                            "folder icon. Can be undone with Ctrl+Z."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(complete), fm_drop_complete_failed);
+    g_signal_connect(complete, "toggled", G_CALLBACK(on_drop_complete_toggled), NULL);
+    gtk_widget_set_margin_top(complete, 6);
+    gtk_box_pack_start(GTK_BOX(box), complete, FALSE, FALSE, 0);
+
     gtk_widget_show_all(btn);
     gtk_widget_show_all(full);
+    gtk_widget_show_all(complete);
 }
 
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */

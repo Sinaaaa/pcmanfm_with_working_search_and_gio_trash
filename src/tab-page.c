@@ -341,6 +341,27 @@ extern gboolean fm_drop_rebuild_full;  /* app-config.c: hidden key drop_rebuild_
 static GdkDragContext* dnd_active; /* see "drag and drop that cannot get stuck" below */
 static void drop_refresh_now(FmTabPage* page);
 
+/* The file view the pointer was last over during a drag (weak), and whether the
+ * last drag ended without a drop. A drop that is refused leaves the TARGET view
+ * as stale as the source one, so it is refreshed too, see on_view_drag_end(). */
+static GtkWidget* dnd_target_view = NULL;
+static gboolean dnd_target_inside = FALSE;     /* the last thing seen of the pointer was a motion over it */
+static gboolean dnd_end_without_drop = FALSE;
+static gboolean dnd_failed_with_error = FALSE; /* drag-failed said "error", not "user cancelled" or "no target" */
+extern gboolean fm_drop_complete_failed;       /* app-config.c: Preferences > Advanced */
+
+static void dnd_target_view_set(GtkWidget* w)
+{
+    if (w == dnd_target_view)
+        return;
+    dnd_target_inside = FALSE;
+    if (dnd_target_view)
+        g_object_remove_weak_pointer(G_OBJECT(dnd_target_view), (gpointer*)&dnd_target_view);
+    dnd_target_view = w;
+    if (w)
+        g_object_add_weak_pointer(G_OBJECT(w), (gpointer*)&dnd_target_view);
+}
+
 #if GTK_CHECK_VERSION(3, 20, 0)
 static GtkWidget* view_inner_widget(FmTabPage* page);
 
@@ -507,6 +528,96 @@ static gboolean widget_in_views(GtkWidget* w, FmTabPage* page)
     return FALSE;
 }
 
+/* The system (the compositor, under Wayland) sometimes cancels a drop that was
+ * hovering over one of our own file views with an error, and nothing happens.
+ * We know the files (the selection of the source view, which a drag does not
+ * touch) and where the pointer was (the last file view it moved over, and no
+ * drag-leave after that), so the drop is done here. Only for an error: a drag
+ * the user cancelled (Escape) or dropped outside of every file view is left alone.
+ *  - the destination is the folder the target view shows, never a folder icon
+ *    under the pointer (there is no way to ask the view which item that was),
+ *  - move if everything is on the destination's file system, else copy, which
+ *    is what a plain drop does; Ctrl/Shift/Alt cannot be known afterwards,
+ *  - files already in that folder, and folders into themselves, are skipped.
+ * The job is libfm's own move/copy job, so progress, errors and undo (Ctrl+Z)
+ * work as for any other drop. */
+static void complete_failed_drop(GtkWidget* src_widget)
+{
+    GtkWidget* sv = gtk_widget_get_ancestor(src_widget, fm_standard_view_get_type());
+    FmTabPage* target = (FmTabPage*)gtk_widget_get_ancestor(dnd_target_view, FM_TYPE_TAB_PAGE);
+    FmPath* dest = target ? fm_tab_page_get_cwd(target) : NULL;
+    GtkWidget* top = target ? gtk_widget_get_toplevel(GTK_WIDGET(target)) : NULL;
+    FmFileInfoList* sel;
+    FmPathList* paths;
+    GFile* df;
+    GFileInfo* di;
+    char* dest_fs = NULL;
+    char* uri;
+    gboolean same_fs = TRUE;
+    GList* l;
+
+    if (!sv || !dest || !GTK_IS_WINDOW(top))
+        return;
+    uri = fm_path_to_uri(dest);
+    if (g_str_has_prefix(uri, "search:") || g_str_has_prefix(uri, "trash:") || g_str_has_prefix(uri, "menu:"))
+    {
+        DND_LOG("failed drop: not completed, %s is not a place to drop to", uri);
+        g_free(uri);
+        return;
+    }
+    g_free(uri);
+    sel = fm_folder_view_dup_selected_files(FM_FOLDER_VIEW(sv));
+    if (!sel)
+        return;
+    paths = fm_path_list_new();
+    for (l = fm_file_info_list_peek_head_link(sel); l; l = l->next)
+    {
+        FmPath* p = fm_file_info_get_path(l->data);
+        FmPath* parent = fm_path_get_parent(p);
+
+        if ((parent && fm_path_equal(parent, dest)) || fm_path_has_prefix(dest, p))
+            continue; /* already there, or into itself */
+        fm_path_list_push_tail(paths, p);
+    }
+    fm_file_info_list_unref(sel);
+    if (fm_path_list_is_empty(paths))
+    {
+        DND_LOG("failed drop: nothing to do (the files are in %p's folder already)", (void*)target);
+        fm_path_list_unref(paths);
+        return;
+    }
+    /* same file system? then move, else copy */
+    df = fm_path_to_gfile(dest);
+    di = g_file_query_info(df, "id::filesystem", G_FILE_QUERY_INFO_NONE, NULL, NULL);
+    if (di)
+    {
+        dest_fs = g_strdup(g_file_info_get_attribute_string(di, "id::filesystem"));
+        g_object_unref(di);
+    }
+    for (l = fm_path_list_peek_head_link(paths); l && same_fs && dest_fs; l = l->next)
+    {
+        GFile* sf = fm_path_to_gfile(l->data);
+        GFileInfo* si = g_file_query_info(sf, "id::filesystem", G_FILE_QUERY_INFO_NONE, NULL, NULL);
+        const char* fs = si ? g_file_info_get_attribute_string(si, "id::filesystem") : NULL;
+
+        same_fs = fs && strcmp(fs, dest_fs) == 0;
+        if (si)
+            g_object_unref(si);
+        g_object_unref(sf);
+    }
+    if (!dest_fs)
+        same_fs = FALSE; /* unknown: the copy cannot lose anything */
+    DND_LOG("failed drop: completing it myself, %s %u file(s) into the folder of page %p",
+            same_fs ? "moving" : "copying", fm_path_list_get_length(paths), (void*)target);
+    if (same_fs)
+        fm_move_files(GTK_WINDOW(top), paths, dest);
+    else
+        fm_copy_files(GTK_WINDOW(top), paths, dest);
+    fm_path_list_unref(paths);
+    g_free(dest_fs);
+    g_object_unref(df);
+}
+
 static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* page)
 {
     /* Guard against views moved between pages in dual-pane mode. */
@@ -523,6 +634,12 @@ static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* 
         return;
     */
     schedule_drop_rebuild(page);
+    if (fm_drop_complete_failed && dnd_end_without_drop && dnd_failed_with_error
+        && dnd_target_view && dnd_target_inside)
+        complete_failed_drop(widget);
+    dnd_end_without_drop = FALSE;
+    dnd_failed_with_error = FALSE;
+    dnd_target_view_set(NULL);
 }
 
 static void _attach_drag_end(GtkWidget* w, FmTabPage* page)
@@ -1203,6 +1320,9 @@ static gboolean dnd_hook_drag_begin(GSignalInvocationHint* ihint, guint n,
         if (dnd_src_widget)
             g_object_add_weak_pointer(G_OBJECT(dnd_src_widget), (gpointer*)&dnd_src_widget);
         dnd_ctx_connect(ctx);
+        dnd_target_view_set(NULL); /* a new drag: nothing is known about its target yet */
+        dnd_end_without_drop = FALSE;
+        dnd_failed_with_error = FALSE;
         DND_LOG("drag-begin: ctx %p (%s) from %s %p", (void*)ctx, G_OBJECT_TYPE_NAME(ctx),
                 w ? G_OBJECT_TYPE_NAME(w) : "?", (void*)w);
         {
@@ -1237,6 +1357,7 @@ static gboolean dnd_hook_drag_end(GSignalInvocationHint* ihint, guint n,
     {
         DND_LOG("drag-end: ctx %p ended normally (drop-performed %s)", (void*)ctx,
                 dnd_drop_time ? "was seen" : "was NOT seen");
+        dnd_end_without_drop = (dnd_drop_time == 0);
         if (dnd_drop_time)
         {
             dnd_last_end_time = g_get_monotonic_time();
@@ -1247,6 +1368,7 @@ static gboolean dnd_hook_drag_end(GSignalInvocationHint* ihint, guint n,
     else if (dnd_kill && ctx == dnd_kill->ctx)
     {
         DND_LOG("drag-end: ctx %p arrived after our gtk_drag_cancel(), good", (void*)ctx);
+        dnd_end_without_drop = TRUE;
         dnd_kill_free(dnd_kill);
     }
     else
@@ -1263,6 +1385,11 @@ static gboolean dnd_hook_drag_motion(GSignalInvocationHint* ihint, guint n,
     static GtkWidget* last = NULL;
     GtkWidget* w = n > 0 ? g_value_get_object(&pv[0]) : NULL;
 
+    if (w && gtk_widget_get_ancestor(w, FM_TYPE_TAB_PAGE)) /* a view, not the notebook around it */
+    {
+        dnd_target_view_set(w);
+        dnd_target_inside = TRUE;
+    }
     if (w != last)
     {
         DND_LOG("drag-motion now over %s %p (toplevel %p)", w ? G_OBJECT_TYPE_NAME(w) : "-",
@@ -1278,6 +1405,8 @@ static gboolean dnd_hook_drag_leave(GSignalInvocationHint* ihint, guint n,
     GtkWidget* w = n > 0 ? g_value_get_object(&pv[0]) : NULL;
 
     DND_LOG("drag-leave from %s %p", w ? G_OBJECT_TYPE_NAME(w) : "-", (void*)w);
+    if (w && w == dnd_target_view)
+        dnd_target_inside = FALSE; /* a motion that follows (the pointer is still there) sets it again */
     return TRUE;
 }
 
@@ -1288,6 +1417,7 @@ static gboolean dnd_hook_drag_failed(GSignalInvocationHint* ihint, guint n,
 
     DND_LOG("drag-failed: ctx %p, result %d (0 success, 1 no target, 2 user cancelled, 3 timeout, 4 grab broken, 5 error)",
             (void*)ctx, n > 2 ? g_value_get_enum(&pv[2]) : -1);
+    dnd_failed_with_error = (n > 2 && g_value_get_enum(&pv[2]) == GTK_DRAG_RESULT_ERROR);
     return TRUE;
 }
 
