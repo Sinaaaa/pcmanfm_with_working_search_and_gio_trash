@@ -1019,6 +1019,13 @@ void fm_app_config_load_from_profile(FmAppConfig* cfg, const char* name)
     g_free(path);
     g_key_file_free(kf);
 
+    /* The file views take their size from the zoom levels (tab-page.c). The
+     * libfm sizes are only what a view is first built with, so make that the
+     * same as the default level: nothing is rebuilt for a size that differs. */
+    ((FmConfig*)cfg)->big_icon_size = fm_zoom_sizes[1];
+    ((FmConfig*)cfg)->small_icon_size = fm_zoom_sizes[1];
+    ((FmConfig*)cfg)->thumbnail_size = fm_zoom_sizes[1];
+
 #if !FM_CHECK_VERSION(1, 2, 0)
     fc_cache = g_key_file_new();
     path = g_build_filename(g_get_user_config_dir(), "pcmanfm", name,

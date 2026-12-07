@@ -99,6 +99,50 @@ static void init_icon_sizes(GtkBuilder* builder, const char* name, gsize off)
     g_signal_connect(combo, "changed", G_CALLBACK(on_icon_size_changed), GSIZE_TO_POINTER(off));
 }
 
+/* hide the label that belongs to a widget of the preferences dialog */
+static void hide_pref_label(GtkWidget* w)
+{
+    GtkWidget* parent = gtk_widget_get_parent(w);
+    GtkWidget* before = NULL;
+    gboolean found = FALSE;
+    GList *kids, *l;
+
+    if (!parent || !GTK_IS_CONTAINER(parent))
+        return;
+    kids = gtk_container_get_children(GTK_CONTAINER(parent));
+    for (l = kids; l; l = l->next)
+    {
+        if (l->data == w)
+            break;
+        before = l->data;
+    }
+    for (l = kids; l; l = l->next)
+        if (GTK_IS_LABEL(l->data) && gtk_label_get_mnemonic_widget(GTK_LABEL(l->data)) == w)
+        {
+            gtk_widget_set_no_show_all(l->data, TRUE);
+            gtk_widget_hide(l->data);
+            found = TRUE;
+        }
+    if (!found && before && GTK_IS_LABEL(before)) /* no mnemonic set: the label in front of it */
+    {
+        gtk_widget_set_no_show_all(before, TRUE);
+        gtk_widget_hide(before);
+    }
+    g_list_free(kids);
+}
+
+/* hide a combo of the preferences dialog together with its label */
+static void hide_pref_row(GtkBuilder* builder, const char* name)
+{
+    GtkWidget* combo = GTK_WIDGET(gtk_builder_get_object(builder, name));
+
+    if (!combo)
+        return;
+    hide_pref_label(combo);
+    gtk_widget_set_no_show_all(combo, TRUE);
+    gtk_widget_hide(combo);
+}
+
 static void on_combo_changed(GtkComboBox* combo, gpointer _off)
 {
     gsize off = GPOINTER_TO_SIZE(_off);
@@ -1404,7 +1448,7 @@ static void init_status_and_zoom_rows(GtkBuilder* builder)
 static void init_side_font_row(GtkBuilder* builder)
 {
     GObject* anchor = gtk_builder_get_object(builder, "si_unit");
-    GtkWidget *box = NULL, *w, *row, *label, *btn, *reset;
+    GtkWidget *box = NULL, *w, *row, *label, *btn, *reset, *combo;
     char* def = NULL;
 
     for (w = anchor ? gtk_widget_get_parent(GTK_WIDGET(anchor)) : NULL; w; w = gtk_widget_get_parent(w))
@@ -1469,6 +1513,28 @@ static void init_side_font_row(GtkBuilder* builder)
     gtk_widget_set_margin_top(row, 6);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);
+
+    /* the icon size of the side pane: the combo of the dialog moves here, one
+     * row below the width, so that all side pane options are together */
+    combo = GTK_WIDGET(gtk_builder_get_object(builder, "pane_icon_size"));
+    if (combo)
+    {
+        hide_pref_label(combo); /* the old label stays behind, hidden */
+        g_object_ref(combo);
+        w = gtk_widget_get_parent(combo);
+        if (w && GTK_IS_CONTAINER(w))
+            gtk_container_remove(GTK_CONTAINER(w), combo);
+        row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        label = gtk_label_new_with_mnemonic(_("Side pane icon _size:"));
+        gtk_widget_set_halign(label, GTK_ALIGN_START);
+        gtk_label_set_mnemonic_widget(GTK_LABEL(label), combo);
+        gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), combo, FALSE, FALSE, 0);
+        gtk_widget_set_margin_top(row, 6);
+        gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+        gtk_widget_show_all(row);
+        g_object_unref(combo);
+    }
 }
 
 /* Label color of cut files (Display tab): files that were cut (Ctrl+X, Cut in
@@ -1687,9 +1753,11 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         /* FIXME: translate FmStandardViewMode <-> GtkListStore index */
 
         /* 'Display' tab */
-        INIT_ICON_SIZES(builder, big_icon_size);
-        INIT_ICON_SIZES(builder, small_icon_size);
-        INIT_ICON_SIZES(builder, thumbnail_size);
+        /* the sizes of the file views are the zoom levels (icon_size_s/m/xl/xxl in
+         * pcmanfm.conf, see tab-page.c); these three settings were not used for that */
+        hide_pref_row(builder, "big_icon_size");
+        hide_pref_row(builder, "small_icon_size");
+        hide_pref_row(builder, "thumbnail_size");
         INIT_ICON_SIZES(builder, pane_icon_size);
 
         INIT_BOOL(builder, FmConfig, show_thumbnail, NULL);
