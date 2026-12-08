@@ -1720,7 +1720,7 @@ static void on_folder_content_changed(FmFolder* folder, FmTabPage* page)
 }
 
 /* "2,9 GiB" -> "2,9GiB": a copy of the size text without any white space (also no-break spaces) */
-static char* size_text_compact(const char* size_str)
+static G_GNUC_UNUSED char* size_text_compact(const char* size_str)
 {
     GString* out = g_string_new(NULL);
     const char* p;
@@ -1735,10 +1735,30 @@ static char* size_text_compact(const char* size_str)
     return g_string_free(out, FALSE);
 }
 
+/* The right hand part of the status bar (FM_STATUS_TEXT_FS_INFO): the size of the
+ * selected file(s) while there is one ("File size: 675,5 KiB"), else the free space
+ * of the volume. The left part keeps name and type only. */
+#define STATUS_FREE_KEY     "fm-status-free"     /* char*: "Free space: ..." of the volume */
+#define STATUS_SEL_SIZE_KEY "fm-status-sel-size" /* char*: size of the selection, or none */
+
+static void status_right_update(FmTabPage* page)
+{
+    const char* sel = g_object_get_data(G_OBJECT(page), STATUS_SEL_SIZE_KEY);
+    const char* want = sel ? sel : g_object_get_data(G_OBJECT(page), STATUS_FREE_KEY);
+
+    if (g_strcmp0(page->status_text[FM_STATUS_TEXT_FS_INFO], want) == 0)
+        return; /* nothing new */
+    g_free(page->status_text[FM_STATUS_TEXT_FS_INFO]);
+    page->status_text[FM_STATUS_TEXT_FS_INFO] = g_strdup(want);
+    g_signal_emit(page, signals[STATUS], 0, (guint)FM_STATUS_TEXT_FS_INFO,
+                  page->status_text[FM_STATUS_TEXT_FS_INFO]);
+}
+
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page)
 {
     cut_note_active_page(page);
     char* msg = page->status_text[FM_STATUS_TEXT_SELECTED_FILES];
+    char* right = NULL; /* the size, for the right hand part of the status bar */
     GString *str;
     g_free(msg);
 
@@ -1755,25 +1775,12 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
             GList *l;
 #endif
             if(size_str)
-            {
-                /* Note to translators: this is the information (size, name, type)
-                   about the selected file in the status bar */
-                char* compact = size_text_compact(size_str);
-
-                g_string_printf(str, _("%s;%s;%s"),
-                            compact,
-                            fm_file_info_get_disp_name(fi),
-                            fm_file_info_get_desc(fi));
-                g_free(compact);
-            }
-            else
-            {
-                /* Note to translators: this is the information (name, type)
-                   about the selected file in the status bar */
-                g_string_printf(str, _("%s;%s"),
-                            fm_file_info_get_disp_name(fi),
-                            fm_file_info_get_desc(fi));
-            }
+                right = g_strdup_printf(_("File size: %s"), size_str);
+            /* Note to translators: this is the information (name, type)
+               about the selected file in the status bar */
+            g_string_printf(str, _("%s;%s"),
+                        fm_file_info_get_disp_name(fi),
+                        fm_file_info_get_desc(fi));
 #if FM_CHECK_VERSION(1, 2, 0)
             /* ---- statusbar plugins support ---- */
             CHECK_MODULES();
@@ -1819,7 +1826,7 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
                 {
                     fm_file_size_to_str(size_str, sizeof(size_str), sum,
                                         fm_config->si_unit);
-                    g_string_append_printf(str, " (%s)", size_str);
+                    right = g_strdup_printf(_("Selected size: %s"), size_str);
                 }
 #if FM_CHECK_VERSION(1, 2, 0)
                 /* ---- statusbar plugins support ---- */
@@ -1848,6 +1855,8 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
     page->status_text[FM_STATUS_TEXT_SELECTED_FILES] = msg;
     g_signal_emit(page, signals[STATUS], 0,
                   (guint)FM_STATUS_TEXT_SELECTED_FILES, msg);
+    g_object_set_data_full(G_OBJECT(page), STATUS_SEL_SIZE_KEY, right, g_free); /* NULL: none */
+    status_right_update(page);
 }
 
 #if FM_CHECK_VERSION(1, 2, 0)
@@ -3991,8 +4000,7 @@ static void on_folder_removed(FmFolder* folder, FmTabPage* page)
 static void on_folder_fs_info(FmFolder* folder, FmTabPage* page)
 {
     guint64 free, total;
-    char* msg = page->status_text[FM_STATUS_TEXT_FS_INFO];
-    g_free(msg);
+    char* msg;
     /* g_debug("%p, fs-info: %d", folder, (int)folder->has_fs_info); */
     if(fm_folder_get_filesystem_info(folder, &total, &free))
     {
@@ -4004,9 +4012,8 @@ static void on_folder_fs_info(FmFolder* folder, FmTabPage* page)
     }
     else
         msg = NULL;
-    page->status_text[FM_STATUS_TEXT_FS_INFO] = msg;
-    g_signal_emit(page, signals[STATUS], 0,
-                  (guint)FM_STATUS_TEXT_FS_INFO, msg);
+    g_object_set_data_full(G_OBJECT(page), STATUS_FREE_KEY, msg, g_free); /* the table owns it now */
+    status_right_update(page); /* shows it unless the size of a selection is shown */
 }
 
 static char* format_status_text(FmTabPage* page)
