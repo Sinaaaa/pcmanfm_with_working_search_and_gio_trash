@@ -1084,6 +1084,48 @@ static void init_drop_rebuild_row(GtkBuilder* builder)
     gtk_widget_show_all(complete);
 }
 
+/* ---- Ctrl+F / Ctrl+J: Find Files and Catfish (Advanced tab) ---- */
+extern gboolean fm_catfish_on_ctrl_f;   /* app-config.c */
+void fm_main_win_apply_search_keys(void); /* main-win.c */
+
+static void on_catfish_ctrl_f_toggled(GtkToggleButton* btn, gpointer unused)
+{
+    fm_catfish_on_ctrl_f = gtk_toggle_button_get_active(btn);
+    fm_main_win_apply_search_keys(); /* takes effect in the open windows at once */
+}
+
+/* "[ ] Ctrl+F opens Catfish, Ctrl+J opens Find Files" */
+static void init_search_keys_row(GtkBuilder* builder)
+{
+    GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
+    GtkWidget *box = NULL, *btn;
+    int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
+
+    for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
+    {
+        GtkWidget* page = gtk_notebook_get_nth_page(nb, i);
+        const char* text = gtk_notebook_get_tab_label_text(nb, page);
+
+        if (text && (g_strcmp0(text, _("Advanced")) == 0 || g_strcmp0(text, "Advanced") == 0))
+            box = find_vbox(page);
+    }
+    if (!box && n > 0)
+        box = find_vbox(gtk_notebook_get_nth_page(nb, n - 1));
+    if (!box)
+    {
+        g_warning("pref: no place found for the search shortcuts option");
+        return;
+    }
+    btn = gtk_check_button_new_with_mnemonic(_("Ctrl+_F opens Catfish, Ctrl+J opens Find Files"));
+    gtk_widget_set_tooltip_text(btn, _("Off: Ctrl+F opens Find Files (the built-in search) and Ctrl+J "
+                                       "opens Catfish. On: the other way round."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), fm_catfish_on_ctrl_f);
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_catfish_ctrl_f_toggled), NULL);
+    gtk_widget_set_margin_top(btn, 6);
+    gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
+    gtk_widget_show_all(btn);
+}
+
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
 
 /* system font at 9 pt: what the status bar uses while no font is set */
@@ -1614,6 +1656,7 @@ static void init_view_font_row(GtkBuilder* builder) { }
 static void init_side_font_row(GtkBuilder* builder) { }
 static void init_startup_veil_row(GtkBuilder* builder) { }
 static void init_drop_rebuild_row(GtkBuilder* builder) { }
+static void init_search_keys_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
@@ -1779,6 +1822,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_cut_color_row(builder);
         init_startup_veil_row(builder);
         init_drop_rebuild_row(builder);
+        init_search_keys_row(builder);
         init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */

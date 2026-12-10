@@ -144,6 +144,7 @@ static void on_key_nav_list(GtkAction* act, FmMainWin* win);
 static void on_open_in_terminal(GtkAction* act, FmMainWin* win);
 /*static void on_open_as_root(GtkAction* act, FmMainWin* win);*/
 static void on_catfish_search(GtkAction* act, FmMainWin* win);
+void fm_main_win_apply_search_keys(void);
 static void on_extract_to_subfolder(GtkAction* act, FmMainWin* win);
 #if FM_CHECK_VERSION(1, 0, 2)
 static void on_search(GtkAction* act, FmMainWin* win);
@@ -475,7 +476,7 @@ static void on_folder_view_sort_changed(FmFolderView* fv, FmMainWin* win)
     update_sort_menu(win);
 }
 
-/* ---- Tools: extract archive(s) into a new subfolder named after the archive ---- */
+/* ---- Tools: extract one archive into a new subfolder named after the archive ---- */
 
 static gboolean is_extractable_archive(FmArchiver *archiver, FmFileInfo *fi)
 {
@@ -505,6 +506,7 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* 
 {
     GtkAction* act;
     gboolean has_selected = n_sel > 0;
+    gboolean can_extract;
 
     if(fv != win->folder_view)
         return;
@@ -530,40 +532,26 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* 
        and also because GIO doesn't support changing the .desktop files
        display names, therefore we have to disable it in some cases */
     has_selected = FALSE;
+    can_extract = FALSE;
     if (n_sel == 1)
     {
         FmFileInfoList *files = fm_folder_view_dup_selected_files(fv);
         FmFileInfo *fi = fm_file_info_list_peek_head(files);
+        FmArchiver *archiver = fm_archiver_get_default();
 #if FM_CHECK_VERSION(1, 2, 0)
         if (fm_file_info_can_set_name(fi))
 #endif
           if (!fm_file_info_is_shortcut(fi) && !fm_file_info_is_desktop_entry(fi))
             has_selected = TRUE;
+        /* 'Extract to New Subfolder' is for one archive, so nothing is looked at
+           when more than one file is selected (a big selection is costly to list) */
+        can_extract = archiver && is_extractable_archive(archiver, fi);
         fm_file_info_list_unref(files);
     }
     act = gtk_ui_manager_get_action(win->ui, "/menubar/EditMenu/Rename");
     gtk_action_set_sensitive(act, has_selected);
-    /* 'Extract to New Subfolder': enabled if any selected file is an archive
-       that the configured archiver can handle */
-    has_selected = FALSE;
-    if (n_sel > 0)
-    {
-        FmArchiver *archiver = fm_archiver_get_default();
-        FmFileInfoList *files = fm_folder_view_dup_selected_files(fv);
-        GList *l;
-
-        if (archiver && files)
-            for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
-                if (is_extractable_archive(archiver, FM_FILE_INFO(l->data)))
-                {
-                    has_selected = TRUE;
-                    break;
-                }
-        if (files)
-            fm_file_info_list_unref(files);
-    }
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ToolMenu/ExtractToSubfolder");
-    gtk_action_set_sensitive(act, has_selected);
+    gtk_action_set_sensitive(act, can_extract);
 }
 
 static gboolean on_view_key_press_event(FmFolderView* fv, GdkEventKey* evt, FmMainWin* win)
@@ -1803,6 +1791,7 @@ static void fm_main_win_init(FmMainWin *win)
     act_grp = gtk_action_group_new("Main");
     gtk_action_group_set_translation_domain(act_grp, NULL);
     gtk_action_group_add_actions(act_grp, main_win_actions, G_N_ELEMENTS(main_win_actions), win);
+    fm_main_win_apply_search_keys(); /* Ctrl+F and Ctrl+J as set in Preferences */
     gtk_action_group_add_toggle_actions(act_grp, main_win_toggle_actions,
                                         G_N_ELEMENTS(main_win_toggle_actions), win);
 #if FM_CHECK_VERSION(1, 2, 0)
@@ -2360,7 +2349,29 @@ static void on_open_in_terminal(GtkAction* act, FmMainWin* win)
         pcmanfm_open_folder_in_terminal(GTK_WINDOW(win), path);
 }
 
-/* Ctrl+F: hand the current folder over to Catfish */
+/* Ctrl+F and Ctrl+J: Find Files (the built-in search) is on Ctrl+F and Catfish on Ctrl+J,
+ * unless "Ctrl+F opens Catfish" is set in Preferences > Advanced, which swaps them.
+ * The accelerators of both actions are changed in the accelerator map (the path is
+ * <Actions>/<name of the action group>/<action>), so every open window and its menus
+ * follow at once, also when the option is changed while the windows are open. */
+extern gboolean fm_catfish_on_ctrl_f; /* app-config.c */
+
+void fm_main_win_apply_search_keys(void)
+{
+#if FM_CHECK_VERSION(1, 0, 2)
+    /* the first call takes the key from the action that has it, the second one gives that
+       action the key that has become free */
+    gtk_accel_map_change_entry("<Actions>/Main/Search", fm_catfish_on_ctrl_f ? GDK_KEY_j : GDK_KEY_f,
+                               GDK_CONTROL_MASK, TRUE);
+    gtk_accel_map_change_entry("<Actions>/Main/Catfish", fm_catfish_on_ctrl_f ? GDK_KEY_f : GDK_KEY_j,
+                               GDK_CONTROL_MASK, TRUE);
+#else
+    /* no Find Files action: Catfish keeps Ctrl+F */
+    gtk_accel_map_change_entry("<Actions>/Main/Catfish", GDK_KEY_f, GDK_CONTROL_MASK, TRUE);
+#endif
+}
+
+/* hand the current folder over to Catfish */
 static void on_catfish_search(GtkAction* act, FmMainWin* win)
 {
     FmPath* cwd = fm_tab_page_get_cwd(win->current_page);
@@ -2396,7 +2407,8 @@ static void on_extract_to_subfolder(GtkAction* act, FmMainWin* win)
     char *first_error = NULL;
     gboolean any = FALSE;
 
-    if (!archiver || !win->folder_view)
+    if (!archiver || !win->folder_view
+        || fm_folder_view_get_n_selected_files(win->folder_view) != 1) /* one archive only */
         return;
     files = fm_folder_view_dup_selected_files(win->folder_view);
     if (!files)
@@ -2539,7 +2551,7 @@ static void pcmanfm_trash_files(GtkWindow* parent, FmPathList* files)
 }
 
 #if FM_CHECK_VERSION(1, 0, 2)
-/* ---- Find Files (Ctrl+J) ----
+/* ---- Find Files (Ctrl+F, or Ctrl+J when swapped with Catfish) ----
  *
  * Builds a native libfm search:// path, so the results open in an ordinary
  * folder view (selection, copy/cut/paste, thumbnails, trash, ... all work).

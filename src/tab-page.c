@@ -1813,21 +1813,14 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
                 files = fm_folder_view_dup_selected_files(fv);
                 for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
                 {
-                    if (fm_file_info_is_dir(l->data))
-                    {
-                        /* if we got a directory then we cannot tell it's size
-                           unless we do deep count but we cannot afford it */
-                        sum = -1;
-                        break;
-                    }
-                    sum += fm_file_info_get_size(l->data);
+                    /* the size of a folder is not known unless its content is
+                       counted, which we cannot afford: folders count as 0 */
+                    if (!fm_file_info_is_dir(l->data))
+                        sum += fm_file_info_get_size(l->data);
                 }
-                if (sum >= 0)
-                {
-                    fm_file_size_to_str(size_str, sizeof(size_str), sum,
-                                        fm_config->si_unit);
-                    right = g_strdup_printf(_("Selected size: %s"), size_str);
-                }
+                fm_file_size_to_str(size_str, sizeof(size_str), sum,
+                                    fm_config->si_unit);
+                right = g_strdup_printf(_("Selected size: %s"), size_str);
 #if FM_CHECK_VERSION(1, 2, 0)
                 /* ---- statusbar plugins support ---- */
                 CHECK_MODULES();

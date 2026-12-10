@@ -36,6 +36,7 @@ gint fm_folder_veil_ms = 150;
 gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = show it at once */
 gboolean fm_drop_rebuild = TRUE;      /* refresh the file view after a drag and drop ends (tab-page.c) */
 gboolean fm_drop_complete_failed = TRUE; /* key drop_complete_failed: do a drop the system cancelled with an error (tab-page.c) */
+gboolean fm_catfish_on_ctrl_f = FALSE; /* key catfish_ctrl_f: Ctrl+F opens Catfish and Ctrl+J Find Files, instead of the other way round (main-win.c) */
 gboolean fm_drop_rebuild_full = TRUE;  /* key drop_rebuild_view: make a new view widget (thumbnails kept) instead of the light refresh */
 
 /* Preferences > Display: icon pixel sizes of the S / M / XL / XXL buttons,
@@ -547,6 +548,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_folder_veil_settle_ms = 0;
     fm_drop_rebuild = TRUE;
     fm_drop_rebuild_full = TRUE;
+    fm_catfish_on_ctrl_f = FALSE;
     fm_drop_complete_failed = TRUE;
     fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
     g_free(fm_statusbar_font);
@@ -769,6 +771,7 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_key_file_get_bool(kf, "ui", "drop_rebuild", &fm_drop_rebuild);
     fm_key_file_get_bool(kf, "ui", "drop_rebuild_view", &fm_drop_rebuild_full);
     fm_key_file_get_bool(kf, "ui", "drop_complete_failed", &fm_drop_complete_failed);
+    fm_key_file_get_bool(kf, "ui", "catfish_ctrl_f", &fm_catfish_on_ctrl_f);
     {
         static const char* const zkeys[4] = { "icon_size_s", "icon_size_m", "icon_size_xl", "icon_size_xxl" };
         char* sf;
@@ -1338,6 +1341,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "folder_veil=%d\nfolder_veil_ms=%d\nfolder_veil_settle_ms=%d\n",
                                fm_folder_veil, fm_folder_veil_ms, fm_folder_veil_settle_ms);
         g_string_append_printf(buf, "drop_rebuild=%d\ndrop_rebuild_view=%d\ndrop_complete_failed=%d\n", fm_drop_rebuild, fm_drop_rebuild_full, fm_drop_complete_failed);
+        g_string_append_printf(buf, "catfish_ctrl_f=%d\n", fm_catfish_on_ctrl_f);
         g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",
                                fm_zoom_sizes[0], fm_zoom_sizes[1], fm_zoom_sizes[2], fm_zoom_sizes[3]);
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);
