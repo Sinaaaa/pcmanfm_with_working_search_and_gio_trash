@@ -1161,6 +1161,39 @@ static void init_rubber_speed_row(GtkBuilder* builder)
     g_signal_connect(spin, "value-changed", G_CALLBACK(on_rubber_speed_changed), NULL);
     gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), spin, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 3);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
+
+/* "View refresh rate for rubber band autoscroll (per second): [200]" */
+extern int fm_rubber_scroll_rate; /* app-config.c */
+
+static void on_rubber_rate_changed(GtkSpinButton* spin, gpointer unused)
+{
+    fm_rubber_scroll_rate = gtk_spin_button_get_value_as_int(spin); /* used the next time an autoscroll starts */
+}
+
+static void init_rubber_rate_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *row, *label, *spin;
+
+    if (!box)
+    {
+        g_warning("pref: no place found for the rubber band step rate option");
+        return;
+    }
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("View _refresh rate for rubber band autoscroll (per second):"));
+    spin = gtk_spin_button_new_with_range(10, 500, 5);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), spin);
+    gtk_widget_set_tooltip_text(spin, _("How many times per second the view is moved while the rubber band "
+                                        "autoscrolls. The speed in pixels per second stays the same; a higher "
+                                        "rate means smaller steps. Takes effect the next time an autoscroll starts."));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_rubber_scroll_rate);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_rubber_rate_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), spin, FALSE, FALSE, 0);
     gtk_widget_set_margin_top(row, 6);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);
@@ -1818,6 +1851,7 @@ static void init_startup_veil_row(GtkBuilder* builder) { }
 static void init_drop_rebuild_row(GtkBuilder* builder) { }
 static void init_search_keys_row(GtkBuilder* builder) { }
 static void init_rubber_speed_row(GtkBuilder* builder) { }
+static void init_rubber_rate_row(GtkBuilder* builder) { }
 static void init_rubber_ramp_row(GtkBuilder* builder) { }
 static void init_sel_size_limit_row(GtkBuilder* builder) { }
 static void init_sel_size_staged_row(GtkBuilder* builder) { }
@@ -1987,6 +2021,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_startup_veil_row(builder);
         init_drop_rebuild_row(builder);
         init_search_keys_row(builder);
+        init_rubber_rate_row(builder);
         init_rubber_speed_row(builder);
         init_rubber_ramp_row(builder);
         init_sel_size_limit_row(builder);

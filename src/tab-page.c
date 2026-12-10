@@ -670,12 +670,14 @@ static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* 
  *  - the coordinates of its pointer events are kept inside the visible part of the view,
  *    which keeps libfm from ever starting its own autoscroll, and
  *  - while the pointer is within RUBBER_ZONE pixels of the edge of the view, or beyond it,
- *    the view is scrolled (fm_rubber_scroll_speed pixels per second) once per frame of the
- *    display, from a tick callback of the widget's frame clock.
+ *    the view is scrolled (fm_rubber_scroll_speed pixels per second) fm_rubber_scroll_rate
+ *    times per second, from a timer of ours (not tied to the refresh rate of the display;
+ *    each step is as long as the time since the last one, so the speed stays the same).
  *    The scrolling is done inside a synthetic motion event, so that libfm finds the pointer
  *    device when the scroll position changes under the band. */
 #if GTK_CHECK_VERSION(3, 20, 0)
 extern int fm_rubber_scroll_speed; /* app-config.c: pixels per second, 0 = no autoscroll */
+extern int fm_rubber_scroll_rate;  /* steps per second */
 extern gboolean fm_rubber_ramp;    /* after fm_rubber_ramp_secs seconds of uninterrupted autoscrolling ... */
 extern int fm_rubber_ramp_factor;  /* ... the speed is this many times higher */
 extern int fm_rubber_ramp_secs;
@@ -686,14 +688,19 @@ extern int fm_rubber_ramp_secs;
 typedef struct
 {
     GtkWidget* view;  /* not owned; the running timer holds a reference to it */
-    guint timer;      /* id of the tick callback, 0: not running */
-    gint64 last_us;   /* frame time of the last tick, 0: none yet */
-    gint64 since_us;  /* frame time of the first tick of this uninterrupted scrolling */
+    guint timer;      /* id of the timer, 0: not running */
+    gint64 last_us;   /* time of the last tick, 0: none yet */
+    gint64 since_us;  /* time of the first tick of this uninterrupted scrolling */
     int dir_x, dir_y; /* where to scroll: -1, 0, 1 */
     gdouble px;       /* how far, in this tick */
 } RubberState;
 
 static gboolean rubber_synth = FALSE; /* the motion event being dispatched is ours */
+
+static void rubber_timer_gone(gpointer data)
+{
+    g_object_unref(((RubberState*)data)->view);
+}
 
 static void rubber_stop(RubberState* st)
 {
@@ -702,7 +709,7 @@ static void rubber_stop(RubberState* st)
         guint id = st->timer;
 
         st->timer = 0;
-        gtk_widget_remove_tick_callback(st->view, id);
+        g_source_remove(id); /* releases the reference to the view */
     }
 }
 
@@ -718,20 +725,23 @@ static gboolean rubber_can_scroll(GtkAdjustment* adj, int dir)
     return FALSE;
 }
 
-/* once per frame of the display while the pointer is at the edge of the view */
-static gboolean rubber_tick(GtkWidget* w, GdkFrameClock* clock, gpointer data)
+/* fm_rubber_scroll_rate times per second while the pointer is at the edge of the view */
+static gboolean rubber_tick(gpointer data)
 {
     RubberState* st = data;
+    GtkWidget* w = st->view;
     GtkAdjustment *hadj, *vadj;
     GdkSeat* seat;
     GdkDevice* ptr;
     GdkWindow* bin;
     GdkModifierType mask = 0;
     GdkEvent* ev;
-    gint64 now = gdk_frame_clock_get_frame_time(clock);
+    gint64 now = g_get_monotonic_time();
     gdouble px, speed = fm_rubber_scroll_speed;
     gint bx = 0, by = 0;
 
+    if (g_source_is_destroyed(g_main_current_source()))
+        return G_SOURCE_REMOVE;
     if (!gtk_widget_get_realized(w) || !gtk_widget_has_grab(w) || speed <= 0)
         goto stop;
     hadj = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(w));
@@ -787,7 +797,10 @@ static void rubber_start(RubberState* st)
     if (st->timer)
         return;
     st->last_us = 0;
-    st->timer = gtk_widget_add_tick_callback(st->view, rubber_tick, st, NULL);
+    g_object_ref(st->view);
+    st->timer = g_timeout_add_full(G_PRIORITY_DEFAULT,
+                                   MAX(1, (guint)(1000.0 / CLAMP(fm_rubber_scroll_rate, 10, 500) + 0.5)),
+                                   rubber_tick, st, rubber_timer_gone);
 }
 
 /* keep @pos (a coordinate in the scrolled window of the view) inside the visible part and
