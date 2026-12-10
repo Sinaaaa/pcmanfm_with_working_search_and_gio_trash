@@ -655,11 +655,230 @@ static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* 
     dnd_target_view_set(NULL);
 }
 
+/* ---- rubber band selection in the icon views: no garbage, a slow autoscroll of our own ----
+ *
+ * libfm's icon view (ExoIconView) asks GDK for the pointer position with
+ * gtk_get_current_event_device(), which is NULL when the code does not run from an
+ * event. Its autoscroll runs from a timer (and the scroll adjustment's value-changed
+ * handler also asks), so with the pointer outside of the view the position is garbage:
+ * GDK complains with "gdk_window_get_device_position_double: assertion
+ * 'GDK_IS_DEVICE (device)' failed" on every tick, and the rubber band selects and
+ * deselects at random.
+ * So, while a view holds the grab that libfm takes for a rubber band:
+ *  - the coordinates of its pointer events are kept inside the visible part of the view,
+ *    which keeps libfm from ever starting its own autoscroll, and
+ *  - while the pointer is within RUBBER_ZONE pixels of the edge of the view, or beyond it,
+ *    the view is scrolled (fm_rubber_scroll_speed pixels per second) once per frame of the
+ *    display, from a tick callback of the widget's frame clock.
+ *    The scrolling is done inside a synthetic motion event, so that libfm finds the pointer
+ *    device when the scroll position changes under the band. */
+#if GTK_CHECK_VERSION(3, 20, 0)
+extern int fm_rubber_scroll_speed; /* app-config.c: pixels per second, 0 = no autoscroll */
+
+#define RUBBER_KEY     "fm-rubber-state"
+#define RUBBER_ZONE    20 /* pixels from the edge of the view where the scrolling starts */
+
+typedef struct
+{
+    GtkWidget* view;  /* not owned; the running timer holds a reference to it */
+    guint timer;      /* id of the tick callback, 0: not running */
+    gint64 last_us;   /* frame time of the last tick, 0: none yet */
+    int dir_x, dir_y; /* where to scroll: -1, 0, 1 */
+    gdouble px;       /* how far, in this tick */
+} RubberState;
+
+static gboolean rubber_synth = FALSE; /* the motion event being dispatched is ours */
+
+static void rubber_stop(RubberState* st)
+{
+    if (st->timer)
+    {
+        guint id = st->timer;
+
+        st->timer = 0;
+        gtk_widget_remove_tick_callback(st->view, id);
+    }
+}
+
+/* the view can still be scrolled in direction @dir */
+static gboolean rubber_can_scroll(GtkAdjustment* adj, int dir)
+{
+    gdouble value = gtk_adjustment_get_value(adj);
+
+    if (dir < 0)
+        return value > gtk_adjustment_get_lower(adj) + 0.01;
+    if (dir > 0)
+        return value < gtk_adjustment_get_upper(adj) - gtk_adjustment_get_page_size(adj) - 0.01;
+    return FALSE;
+}
+
+/* once per frame of the display while the pointer is at the edge of the view */
+static gboolean rubber_tick(GtkWidget* w, GdkFrameClock* clock, gpointer data)
+{
+    RubberState* st = data;
+    GtkAdjustment *hadj, *vadj;
+    GdkSeat* seat;
+    GdkDevice* ptr;
+    GdkWindow* bin;
+    GdkModifierType mask = 0;
+    GdkEvent* ev;
+    gint64 now = gdk_frame_clock_get_frame_time(clock);
+    gdouble px, speed = fm_rubber_scroll_speed;
+    gint bx = 0, by = 0;
+
+    if (!gtk_widget_get_realized(w) || !gtk_widget_has_grab(w) || speed <= 0)
+        goto stop;
+    hadj = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(w));
+    vadj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(w));
+    seat = gdk_display_get_default_seat(gtk_widget_get_display(w));
+    ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+    bin = drop_view_bin_window(w);
+    if (!hadj || !vadj || !ptr || !bin)
+        goto stop;
+    gdk_window_get_device_position(bin, ptr, &bx, &by, &mask);
+    if (!(mask & GDK_BUTTON1_MASK))
+        goto stop;
+    if (!rubber_can_scroll(hadj, st->dir_x))
+        st->dir_x = 0;
+    if (!rubber_can_scroll(vadj, st->dir_y))
+        st->dir_y = 0;
+    if (!st->dir_x && !st->dir_y)
+        goto stop; /* a motion of the pointer starts it again */
+    if (!st->last_us) /* the first frame only sets the time */
+    {
+        st->last_us = now;
+        return G_SOURCE_CONTINUE;
+    }
+    px = speed * (now - st->last_us) / 1000000.0;
+    st->last_us = now;
+    st->px = MIN(px, speed * 0.25); /* not a jump after the program has been busy */
+
+    ev = gdk_event_new(GDK_MOTION_NOTIFY);
+    ev->motion.window = g_object_ref(bin);
+    ev->motion.send_event = TRUE;
+    ev->motion.time = GDK_CURRENT_TIME;
+    ev->motion.x = bx;
+    ev->motion.y = by;
+    ev->motion.state = mask;
+    gdk_event_set_device(ev, ptr);
+    rubber_synth = TRUE;
+    gtk_main_do_event(ev); /* on_rubber_motion() does the scrolling; "current event" is set while it runs */
+    rubber_synth = FALSE;
+    gdk_event_free(ev);
+    return G_SOURCE_CONTINUE;
+
+stop:
+    st->timer = 0;
+    return G_SOURCE_REMOVE;
+}
+
+static void rubber_start(RubberState* st)
+{
+    if (st->timer)
+        return;
+    st->last_us = 0;
+    st->timer = gtk_widget_add_tick_callback(st->view, rubber_tick, st, NULL);
+}
+
+/* keep @pos (a coordinate in the scrolled window of the view) inside the visible part and
+ * tell whether it is in the zone where the scrolling starts */
+static void rubber_axis(GtkAdjustment* adj, gdouble* pos, int* dir)
+{
+    gdouble value = gtk_adjustment_get_value(adj);
+    gdouble page = gtk_adjustment_get_page_size(adj);
+    gdouble range = gtk_adjustment_get_upper(adj) - gtk_adjustment_get_lower(adj);
+    gdouble rel = *pos - value; /* where in the visible part */
+
+    *dir = 0;
+    if (range > page + 0.5)
+    {
+        if (rel < RUBBER_ZONE)
+            *dir = -1;
+        else if (rel > page - RUBBER_ZONE)
+            *dir = 1;
+    }
+    if (page > 4)
+        *pos = CLAMP(*pos, value + 1, value + page - 2);
+}
+
+/* before the view's own handler */
+static gboolean on_rubber_motion(GtkWidget* w, GdkEventMotion* ev, RubberState* st)
+{
+    GtkAdjustment *hadj, *vadj;
+    gdouble x, y;
+    int dx, dy;
+
+    if (!gtk_widget_has_grab(w)) /* libfm holds the grab for as long as it is rubber banding */
+    {
+        rubber_stop(st);
+        return FALSE;
+    }
+    hadj = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(w));
+    vadj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(w));
+    if (!hadj || !vadj)
+        return FALSE;
+    if (rubber_synth) /* our timer: scroll here, inside the event */
+    {
+        if (st->dir_x)
+            gtk_adjustment_set_value(hadj, gtk_adjustment_get_value(hadj) + st->dir_x * st->px);
+        if (st->dir_y)
+            gtk_adjustment_set_value(vadj, gtk_adjustment_get_value(vadj) + st->dir_y * st->px);
+        return TRUE; /* the view's handler has nothing to do: the pointer has not moved */
+    }
+    x = ev->x;
+    y = ev->y;
+    rubber_axis(hadj, &x, &dx);
+    rubber_axis(vadj, &y, &dy);
+    ev->x = x;
+    ev->y = y;
+    st->dir_x = dx;
+    st->dir_y = dy;
+    if (fm_rubber_scroll_speed > 0 && (dx || dy))
+        rubber_start(st);
+    else
+        rubber_stop(st);
+    return FALSE;
+}
+
+static void rubber_state_free(gpointer data)
+{
+    g_free(data);
+}
+
+static void rubber_attach(GtkWidget* w)
+{
+    RubberState* st;
+
+    if (strcmp(G_OBJECT_TYPE_NAME(w), "ExoIconView") != 0 /* the tree view of the list is fine */
+        || g_object_get_data(G_OBJECT(w), RUBBER_KEY))
+        return;
+    st = g_new0(RubberState, 1);
+    st->view = w;
+    g_object_set_data_full(G_OBJECT(w), RUBBER_KEY, st, rubber_state_free);
+    g_signal_connect(w, "motion-notify-event", G_CALLBACK(on_rubber_motion), st);
+}
+
+static void rubber_detach(GtkWidget* w)
+{
+    RubberState* st = g_object_get_data(G_OBJECT(w), RUBBER_KEY);
+
+    if (!st)
+        return;
+    rubber_stop(st);
+    g_signal_handlers_disconnect_by_func(w, on_rubber_motion, st);
+    g_object_set_data(G_OBJECT(w), RUBBER_KEY, NULL); /* frees st */
+}
+#else
+static void rubber_attach(GtkWidget* w) { }
+static void rubber_detach(GtkWidget* w) { }
+#endif
+
 static void _attach_drag_end(GtkWidget* w, FmTabPage* page)
 {
     if (g_object_get_data(G_OBJECT(w), DRAG_END_ATTACHED))
         return;
     g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, GINT_TO_POINTER(1));
+    rubber_attach(w);
     g_signal_connect(w, "drag-end", G_CALLBACK(on_view_drag_end), page);
     if (GTK_IS_CONTAINER(w))
     {
@@ -677,6 +896,7 @@ static void _detach_drag_end(GtkWidget* w, FmTabPage* page)
     if (!g_object_get_data(G_OBJECT(w), DRAG_END_ATTACHED))
         return;
     g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, NULL);
+    rubber_detach(w);
     g_signal_handlers_disconnect_by_func(w, on_view_drag_end, page);
     g_signal_handlers_disconnect_by_func(w, on_drag_end_child_added, page);
     g_signal_handlers_disconnect_by_func(w, on_drag_end_child_removed, page);

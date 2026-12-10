@@ -1094,14 +1094,14 @@ static void on_catfish_ctrl_f_toggled(GtkToggleButton* btn, gpointer unused)
     fm_main_win_apply_search_keys(); /* takes effect in the open windows at once */
 }
 
-/* "[ ] Ctrl+F opens Catfish, Ctrl+J opens Find Files" */
-static void init_search_keys_row(GtkBuilder* builder)
+/* the box of the Advanced tab (else of the last tab) that our own rows are added to */
+static GtkWidget* find_advanced_box(GtkBuilder* builder)
 {
     GtkNotebook* nb = GTK_NOTEBOOK(gtk_builder_get_object(builder, "notebook"));
-    GtkWidget *box = NULL, *btn;
+    GtkWidget* box = NULL;
     int i, n = nb ? gtk_notebook_get_n_pages(nb) : 0;
 
-    for (i = 0; i < n && !box; i++) /* the tab labelled Advanced, else the last one */
+    for (i = 0; i < n && !box; i++)
     {
         GtkWidget* page = gtk_notebook_get_nth_page(nb, i);
         const char* text = gtk_notebook_get_tab_label_text(nb, page);
@@ -1111,6 +1111,14 @@ static void init_search_keys_row(GtkBuilder* builder)
     }
     if (!box && n > 0)
         box = find_vbox(gtk_notebook_get_nth_page(nb, n - 1));
+    return box;
+}
+
+/* "[ ] Ctrl+F opens Catfish, Ctrl+J opens Find Files" */
+static void init_search_keys_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *btn;
+
     if (!box)
     {
         g_warning("pref: no place found for the search shortcuts option");
@@ -1124,6 +1132,38 @@ static void init_search_keys_row(GtkBuilder* builder)
     gtk_widget_set_margin_top(btn, 6);
     gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
     gtk_widget_show_all(btn);
+}
+
+/* "Rubber band autoscroll speed: [30] pixels per second" (0: none) */
+extern int fm_rubber_scroll_speed; /* app-config.c */
+
+static void on_rubber_speed_changed(GtkSpinButton* spin, gpointer unused)
+{
+    fm_rubber_scroll_speed = gtk_spin_button_get_value_as_int(spin);
+}
+
+static void init_rubber_speed_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *row, *label, *spin;
+
+    if (!box)
+    {
+        g_warning("pref: no place found for the rubber band speed option");
+        return;
+    }
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Rubber band _autoscroll speed (pixels per second, 0: off):"));
+    spin = gtk_spin_button_new_with_range(0, 1000, 5);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), spin);
+    gtk_widget_set_tooltip_text(spin, _("How fast the view scrolls while you select with a rubber band "
+                                        "and hold the pointer at the top or bottom edge of the view."));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_rubber_scroll_speed);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_rubber_speed_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), spin, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
 }
 
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
@@ -1657,6 +1697,7 @@ static void init_side_font_row(GtkBuilder* builder) { }
 static void init_startup_veil_row(GtkBuilder* builder) { }
 static void init_drop_rebuild_row(GtkBuilder* builder) { }
 static void init_search_keys_row(GtkBuilder* builder) { }
+static void init_rubber_speed_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
@@ -1823,6 +1864,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_startup_veil_row(builder);
         init_drop_rebuild_row(builder);
         init_search_keys_row(builder);
+        init_rubber_speed_row(builder);
         init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */
