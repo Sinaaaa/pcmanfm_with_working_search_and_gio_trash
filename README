@@ -1,5 +1,5 @@
 I use Arch BTW dependencies: (you can figure this out on your own on Debian or whatever)
-pacman -S libfm-gtk3 libfm intltool
+pacman -S libfm-gtk3 libfm intltool libnotify
 (if you use gpaste, it's better to just not use pcmanfm at all) 
 
 After git cloning, cd into the pcmanfm_with_working_search_and_gio_trash folder & then run:
