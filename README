@@ -1,6 +1,7 @@
 I use Arch BTW dependencies: (you can figure this out on your own on Debian or whatever)
 pacman -S libfm-gtk3 libfm intltool libnotify
-(if you use gpaste, it's better to just not use pcmanfm at all) 
+
+If you use gpaste, it's better to just not use pcmanfm at all! (it ruins copy pasting in pcmanfm, fork and vanilla)
 
 After git cloning, cd into the pcmanfm_with_working_search_and_gio_trash folder & then run:
 ./autogen.sh
@@ -8,6 +9,10 @@ After git cloning, cd into the pcmanfm_with_working_search_and_gio_trash folder 
 make -j"$(nproc)"
 sudo make install
 
+Main concept:
+
+Do everything possible to turn pcmanfm usable & more customisable without forking the two libfm libraries too. This means hacky work with lots of workarounds, but before eating my round tuit 
+thought it would be better than forking & to some extent maintaining those. (now I'm not as convinced, but so far it seem the goal has been largely achieved)
 
 General fixes:
 
@@ -22,6 +27,20 @@ These are also now the default, but the debounce for regular size post startup i
 (if flickering actually starts happening in regular use after startup, that 0 value is the first thing to look at)
 I swear I hate the fancy animations & they ONLY serve to stop pcmanfm to do flicker like something that's broken. 
 I apologize for adding them, lol. (even though it's pretty cool) 
+
+For the bottom status bar vanilla pcmanfm calculates the sum of file sizes of the selected items up to an arbitrary 1000 items. However in my testing even much fewer items can lag, 
+every time there is a focus change event libfm runs `fm_folder_view_dup_selected_files()` which is suprisingly expensive & can lag your rubberband view scrolling quite easily.
+(to add insult to imjury the thumbnailer can trigger this expensive call many additional times / second, depending on how fast your PC is, so on a fast nvme ssd even if you have a 
+nuclear reactor this could potentially surprise)
+Anyway what I have tried to do here with my vibig assistant is to add a config option to change this limit of 1000 in advanced settings & there is also a -by default enabled- new option called 
+staged size calculation, this will attempt to only do the expensive function call when pcmanfm is idle & there is a real selection change, mostly ignoring the thumbnailer's noise.
+
+Rubberband selection in the regular pcmanfm is extraordinarily buggy. So now my fork has kind if reimplemented this. There are settings in advanced to fine tune this, but imo it turned out
+quite well, it's much smoother & doesn't do the strobic select / deselect spam anymore due to functional file view edge clamping. 
+
+
+
+
 
 
 Trashing is now using gio-trash. The advantage of this is that it actually works with BTRFS.
@@ -68,13 +87,13 @@ cleared from the list if not mounted / connected)
 that will populate the working folder wantonly & in the tools menu a saner variant that makes the expected subfolder. The advantage of this once again
 that it works without patching libfm & sometimes even the wanton spamming is desired, so we get both, yay?
 
-Reguar search: ctrl+j "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisks are especially taken into consideration.
- ctrl+f is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.
-The way ctrl+j search works means if there are folders found that match your search critera, then files within those found folders will not be
+Reguar search: ctrl+f "cat *** dog" will find AdogXYZcat_tiger***.txt, yes asterisks are especially taken into consideration.
+ ctrl+j is gooing to open catfish if installed, have not tested if the app crashes without it nbeing there.
+The way ctrl+f search works means if there are folders found that match your search critera, then files within those found folders will not be
 listed among the search results, so this is why we have the new "Exclude folders from search" checkbox.
 In the rare cases where this is not enough & you for real want folder & files intermingled in your search results (???)
-, then you can still use ctrl+e dumb filtering to look for stuff & ultimiately there is always ctrl+f catfish.
-I like having catfish on ctrl+f & it's a very nice complete, performant search solution that can search for file contents too if needed.
+, then you can still use ctrl+e dumb filtering to look for stuff & ultimiately there is always ctrl+j catfish.
+I like having catfish on ctrl+j & it's a very nice complete, performant search solution that can search for file contents too if needed.
 
 pcmanfm no longer has a setting for enabling trash can, now trash is used all the time if you press the delete button. The right click menu only has a delete option. (this is necessary, because libfm actively fights us otherwise) 
 However the edit menu has a trash option, so it's still possible to trash something mouse only, however inconvenient it is, I know. 
