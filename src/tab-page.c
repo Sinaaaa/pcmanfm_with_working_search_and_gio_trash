@@ -674,6 +674,9 @@ static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* 
  *    device when the scroll position changes under the band. */
 #if GTK_CHECK_VERSION(3, 20, 0)
 extern int fm_rubber_scroll_speed; /* app-config.c: pixels per second, 0 = no autoscroll */
+extern gboolean fm_rubber_ramp;    /* after fm_rubber_ramp_secs seconds of uninterrupted autoscrolling ... */
+extern int fm_rubber_ramp_factor;  /* ... the speed is this many times higher */
+extern int fm_rubber_ramp_secs;
 
 #define RUBBER_KEY     "fm-rubber-state"
 #define RUBBER_ZONE    20 /* pixels from the edge of the view where the scrolling starts */
@@ -683,6 +686,7 @@ typedef struct
     GtkWidget* view;  /* not owned; the running timer holds a reference to it */
     guint timer;      /* id of the tick callback, 0: not running */
     gint64 last_us;   /* frame time of the last tick, 0: none yet */
+    gint64 since_us;  /* frame time of the first tick of this uninterrupted scrolling */
     int dir_x, dir_y; /* where to scroll: -1, 0, 1 */
     gdouble px;       /* how far, in this tick */
 } RubberState;
@@ -746,9 +750,13 @@ static gboolean rubber_tick(GtkWidget* w, GdkFrameClock* clock, gpointer data)
         goto stop; /* a motion of the pointer starts it again */
     if (!st->last_us) /* the first frame only sets the time */
     {
-        st->last_us = now;
+        st->last_us = st->since_us = now;
         return G_SOURCE_CONTINUE;
     }
+    /* the timer is stopped whenever the scrolling is interrupted (the pointer leaves the
+       edge zone, the end is reached, the button is released), so this counts uninterrupted time */
+    if (fm_rubber_ramp && now - st->since_us >= (gint64)fm_rubber_ramp_secs * 1000000)
+        speed *= fm_rubber_ramp_factor;
     px = speed * (now - st->last_us) / 1000000.0;
     st->last_us = now;
     st->px = MIN(px, speed * 0.25); /* not a jump after the program has been busy */

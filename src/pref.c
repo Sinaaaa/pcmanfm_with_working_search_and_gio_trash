@@ -1166,6 +1166,63 @@ static void init_rubber_speed_row(GtkBuilder* builder)
     gtk_widget_show_all(row);
 }
 
+/* "[ ] Speed up the autoscroll: [3] times, after [5] seconds" */
+extern gboolean fm_rubber_ramp;   /* app-config.c */
+extern int fm_rubber_ramp_factor;
+extern int fm_rubber_ramp_secs;
+
+static void on_rubber_ramp_toggled(GtkToggleButton* btn, GtkWidget* spins)
+{
+    fm_rubber_ramp = gtk_toggle_button_get_active(btn);
+    gtk_widget_set_sensitive(spins, fm_rubber_ramp);
+}
+
+static void on_rubber_ramp_factor_changed(GtkSpinButton* spin, gpointer unused)
+{
+    fm_rubber_ramp_factor = gtk_spin_button_get_value_as_int(spin);
+}
+
+static void on_rubber_ramp_secs_changed(GtkSpinButton* spin, gpointer unused)
+{
+    fm_rubber_ramp_secs = gtk_spin_button_get_value_as_int(spin);
+}
+
+static void init_rubber_ramp_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *row, *check, *spins, *spin;
+
+    if (!box)
+    {
+        g_warning("pref: no place found for the rubber band speed-up option");
+        return;
+    }
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    check = gtk_check_button_new_with_mnemonic(_("Speed up the autoscroll:"));
+    gtk_widget_set_tooltip_text(check, _("The longer the rubber band scrolls the view without a pause, the "
+                                         "faster it gets: after the given time its speed is multiplied."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(check), fm_rubber_ramp);
+    gtk_box_pack_start(GTK_BOX(row), check, FALSE, FALSE, 0);
+
+    spins = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    spin = gtk_spin_button_new_with_range(2, 10, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_rubber_ramp_factor);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_rubber_ramp_factor_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(spins), spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(spins), gtk_label_new(_("times, after")), FALSE, FALSE, 0);
+    spin = gtk_spin_button_new_with_range(3, 20, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_rubber_ramp_secs);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_rubber_ramp_secs_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(spins), spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(spins), gtk_label_new(_("seconds")), FALSE, FALSE, 0);
+    gtk_widget_set_sensitive(spins, fm_rubber_ramp);
+    gtk_box_pack_start(GTK_BOX(row), spins, FALSE, FALSE, 0);
+
+    g_signal_connect(check, "toggled", G_CALLBACK(on_rubber_ramp_toggled), spins);
+    gtk_widget_set_margin_top(row, 3);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
+
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
 
 /* system font at 9 pt: what the status bar uses while no font is set */
@@ -1698,6 +1755,7 @@ static void init_startup_veil_row(GtkBuilder* builder) { }
 static void init_drop_rebuild_row(GtkBuilder* builder) { }
 static void init_search_keys_row(GtkBuilder* builder) { }
 static void init_rubber_speed_row(GtkBuilder* builder) { }
+static void init_rubber_ramp_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
@@ -1865,6 +1923,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_drop_rebuild_row(builder);
         init_search_keys_row(builder);
         init_rubber_speed_row(builder);
+        init_rubber_ramp_row(builder);
         init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */

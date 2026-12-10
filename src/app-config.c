@@ -36,6 +36,9 @@ gint fm_folder_veil_ms = 150;
 gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = show it at once */
 gboolean fm_drop_rebuild = TRUE;      /* refresh the file view after a drag and drop ends (tab-page.c) */
 gboolean fm_drop_complete_failed = TRUE; /* key drop_complete_failed: do a drop the system cancelled with an error (tab-page.c) */
+gboolean fm_rubber_ramp = FALSE; /* keys rubber_ramp, rubber_ramp_factor, rubber_ramp_seconds: after that many seconds of uninterrupted autoscrolling the speed is multiplied by the factor (tab-page.c) */
+int fm_rubber_ramp_factor = 3;   /* 2 - 10 */
+int fm_rubber_ramp_secs = 5;     /* 3 - 20 */
 int fm_rubber_scroll_speed = 500; /* key rubber_scroll_speed: pixels per second the view scrolls while the rubber band is at its edge, 0 = not (tab-page.c) */
 gboolean fm_catfish_on_ctrl_f = FALSE; /* key catfish_ctrl_f: Ctrl+F opens Catfish and Ctrl+J Find Files, instead of the other way round (main-win.c) */
 gboolean fm_drop_rebuild_full = TRUE;  /* key drop_rebuild_view: make a new view widget (thumbnails kept) instead of the light refresh */
@@ -551,6 +554,9 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_drop_rebuild_full = TRUE;
     fm_catfish_on_ctrl_f = FALSE;
     fm_rubber_scroll_speed = 500;
+    fm_rubber_ramp = FALSE;
+    fm_rubber_ramp_factor = 3;
+    fm_rubber_ramp_secs = 5;
     fm_drop_complete_failed = TRUE;
     fm_zoom_sizes[0] = 24; fm_zoom_sizes[1] = 64; fm_zoom_sizes[2] = 128; fm_zoom_sizes[3] = 192;
     g_free(fm_statusbar_font);
@@ -776,6 +782,11 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_key_file_get_bool(kf, "ui", "catfish_ctrl_f", &fm_catfish_on_ctrl_f);
     fm_key_file_get_int(kf, "ui", "rubber_scroll_speed", &fm_rubber_scroll_speed);
     fm_rubber_scroll_speed = CLAMP(fm_rubber_scroll_speed, 0, 1000);
+    fm_key_file_get_bool(kf, "ui", "rubber_ramp", &fm_rubber_ramp);
+    fm_key_file_get_int(kf, "ui", "rubber_ramp_factor", &fm_rubber_ramp_factor);
+    fm_key_file_get_int(kf, "ui", "rubber_ramp_seconds", &fm_rubber_ramp_secs);
+    fm_rubber_ramp_factor = CLAMP(fm_rubber_ramp_factor, 2, 10);
+    fm_rubber_ramp_secs = CLAMP(fm_rubber_ramp_secs, 3, 20);
     {
         static const char* const zkeys[4] = { "icon_size_s", "icon_size_m", "icon_size_xl", "icon_size_xxl" };
         char* sf;
@@ -1347,6 +1358,8 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "drop_rebuild=%d\ndrop_rebuild_view=%d\ndrop_complete_failed=%d\n", fm_drop_rebuild, fm_drop_rebuild_full, fm_drop_complete_failed);
         g_string_append_printf(buf, "catfish_ctrl_f=%d\n", fm_catfish_on_ctrl_f);
         g_string_append_printf(buf, "rubber_scroll_speed=%d\n", fm_rubber_scroll_speed);
+        g_string_append_printf(buf, "rubber_ramp=%d\nrubber_ramp_factor=%d\nrubber_ramp_seconds=%d\n",
+                               fm_rubber_ramp, fm_rubber_ramp_factor, fm_rubber_ramp_secs);
         g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",
                                fm_zoom_sizes[0], fm_zoom_sizes[1], fm_zoom_sizes[2], fm_zoom_sizes[3]);
         g_string_append_printf(buf, "statusbar_height=%d\n", fm_statusbar_height);
