@@ -1256,6 +1256,36 @@ static void init_sel_size_limit_row(GtkBuilder* builder)
     gtk_widget_show_all(row);
 }
 
+/* "[ ] Enable staged size calculation beyond the file limit" */
+extern gboolean fm_sel_size_staged; /* app-config.c */
+
+static void on_sel_size_staged_toggled(GtkToggleButton* btn, gpointer unused)
+{
+    fm_sel_size_staged = gtk_toggle_button_get_active(btn); /* used from the next selection change on */
+}
+
+static void init_sel_size_staged_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *btn;
+
+    if (!box)
+    {
+        g_warning("pref: no place found for the staged size calculation option");
+        return;
+    }
+    btn = gtk_check_button_new_with_mnemonic(_("Enable _staged size calculation beyond the file limit"));
+    gtk_widget_set_tooltip_text(btn, _("Above the limit the size of the selection is still added up, but "
+                                       "only once nothing has happened for a moment (no mouse movement in "
+                                       "any window of the program, no keys, no scrolling, no change of the "
+                                       "selection). Collecting a big selection cannot be interrupted, so "
+                                       "the program is unresponsive while it runs; the status bar says so."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(btn), fm_sel_size_staged);
+    g_signal_connect(btn, "toggled", G_CALLBACK(on_sel_size_staged_toggled), NULL);
+    gtk_widget_set_margin_top(btn, 3);
+    gtk_box_pack_start(GTK_BOX(box), btn, FALSE, FALSE, 0);
+    gtk_widget_show_all(btn);
+}
+
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
 
 /* system font at 9 pt: what the status bar uses while no font is set */
@@ -1790,6 +1820,7 @@ static void init_search_keys_row(GtkBuilder* builder) { }
 static void init_rubber_speed_row(GtkBuilder* builder) { }
 static void init_rubber_ramp_row(GtkBuilder* builder) { }
 static void init_sel_size_limit_row(GtkBuilder* builder) { }
+static void init_sel_size_staged_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
@@ -1959,6 +1990,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_rubber_speed_row(builder);
         init_rubber_ramp_row(builder);
         init_sel_size_limit_row(builder);
+        init_sel_size_staged_row(builder);
         init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */

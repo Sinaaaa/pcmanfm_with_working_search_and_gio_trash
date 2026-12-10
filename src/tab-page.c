@@ -92,6 +92,8 @@ static void on_folder_content_changed(FmFolder* folder, FmTabPage* page);
 static FmJobErrorAction on_folder_error(FmFolder* folder, GError* err, FmJobErrorSeverity severity, FmTabPage* page);
 
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page);
+static void rawsel_attach(GtkWidget* w, FmTabPage* page);
+static void rawsel_detach(GtkWidget* w);
 static void cut_note_active_page(FmTabPage* page);
 static void cut_forget_page(FmTabPage* page);
 #if FM_CHECK_VERSION(1, 2, 0)
@@ -887,6 +889,7 @@ static void _attach_drag_end(GtkWidget* w, FmTabPage* page)
         return;
     g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, GINT_TO_POINTER(1));
     rubber_attach(w);
+    rawsel_attach(w, page);
     g_signal_connect(w, "drag-end", G_CALLBACK(on_view_drag_end), page);
     if (GTK_IS_CONTAINER(w))
     {
@@ -905,6 +908,7 @@ static void _detach_drag_end(GtkWidget* w, FmTabPage* page)
         return;
     g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, NULL);
     rubber_detach(w);
+    rawsel_detach(w);
     g_signal_handlers_disconnect_by_func(w, on_view_drag_end, page);
     g_signal_handlers_disconnect_by_func(w, on_drag_end_child_added, page);
     g_signal_handlers_disconnect_by_func(w, on_drag_end_child_removed, page);
@@ -1982,11 +1986,325 @@ static void status_right_update(FmTabPage* page)
                   page->status_text[FM_STATUS_TEXT_FS_INFO]);
 }
 
+/* ---- timing of the selection change handlers ----
+ * Run with PCMANFM_SEL_PROFILE=1 G_MESSAGES_DEBUG=all from a terminal. For every selection
+ * change of two or more items one line is printed with where the time went. Above the
+ * size limit (or with the limit at 0) the size work is done anyway, and thrown away, so that
+ * its cost can be seen without raising the limit. The times are in milliseconds. */
+static gboolean sel_profile_on(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char* e = g_getenv("PCMANFM_SEL_PROFILE");
+
+        on = (e && *e && strcmp(e, "0") != 0);
+    }
+    return on;
+}
+
+#define SEL_MS_SINCE(t) ((g_get_monotonic_time() - (t)) / 1000.0)
+static gint64 sel_prof_prev_enter = 0;  /* when the previous call began */
+static double sel_prof_prev_total = 0;  /* and how long it took: the rest of the gap is spent elsewhere (libfm, GTK, drawing) */
+
+/* ---- staged size calculation for selections above the limit ----
+ *
+ * Collecting a big selection (fm_folder_view_dup_selected_files()) takes long and cannot be
+ * interrupted. With "staged size calculation" it is not done on every selection change
+ * but once the program has been idle for STAGED_IDLE_US:
+ *  - the right hand part of the status bar says "Waiting for idle";
+ *  - anything that is not idle starts the wait again: moving the pointer over a window of
+ *    this program (any of them), pressing a key or a button, the mouse wheel, scrolling the
+ *    view (so also dragging a scroll bar, or a rubber band that scrolls), and of course a
+ *    change of the selection, which also drops the job. The pointer is looked at
+ *    every STAGED_POLL_MS, because widgets without a motion event mask get no motion
+ *    events; the rest is noticed by emission hooks;
+ *  - then "Calculating Size" is shown in red, and STAGED_PAINT_US later, if still idle, the
+ *    work is done in one go (the delay is for the message to get painted before the program
+ *    stops answering), and the size replaces the message. */
+extern gboolean fm_sel_size_staged; /* app-config.c */
+
+#define STAGED_KEY      "fm-staged-size"
+#define STAGED_N_KEY    "fm-staged-size-n"  /* GINT: number of selected items of the last staged job, kept after it is done */
+#define STAGED_IDLE_US  300000 /* how long nothing may happen */
+#define STAGED_POLL_MS  50
+#define STAGED_PAINT_US 60000
+
+typedef struct
+{
+    guint timer;           /* 0: not running */
+    int phase;             /* 1: waiting for idle, 2: "Calculating Size" is shown */
+    gint64 activity_us;    /* last activity seen by this job */
+    gint64 shown_us;       /* when phase 2 began */
+    GdkWindow* last_win;   /* where the pointer was at the last look (only the windows of this program count) */
+    gint last_x, last_y;
+    gboolean have_ptr;
+} StagedSize;
+
+static gint64 staged_activity_us = 0; /* last key, button, wheel or scrolling, in any window of the program */
+
+static void staged_note_activity(void)
+{
+    staged_activity_us = g_get_monotonic_time();
+}
+
+static gboolean staged_hook(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    staged_activity_us = g_get_monotonic_time();
+    return TRUE; /* stay installed */
+}
+
+static void staged_hooks_install(void)
+{
+    static const char* const names[] = { "key-press-event", "button-press-event", "button-release-event",
+                                         "scroll-event", "motion-notify-event" };
+    static gboolean done = FALSE;
+    guint i;
+
+    if (done)
+        return;
+    done = TRUE;
+    g_type_class_ref(GTK_TYPE_WIDGET); /* a signal is only known once the class is set up */
+    for (i = 0; i < G_N_ELEMENTS(names); i++)
+    {
+        guint id = g_signal_lookup(names[i], GTK_TYPE_WIDGET);
+
+        if (id)
+            g_signal_add_emission_hook(id, 0, staged_hook, NULL, NULL);
+    }
+}
+
+static void staged_cancel(FmTabPage* page)
+{
+    StagedSize* st = g_object_get_data(G_OBJECT(page), STAGED_KEY);
+
+    if (!st)
+        return;
+    if (st->timer)
+    {
+        guint id = st->timer;
+
+        st->timer = 0;
+        g_source_remove(id); /* releases the reference to the page */
+    }
+    g_object_set_data(G_OBJECT(page), STAGED_KEY, NULL); /* frees st */
+}
+
+/* the pointer has moved over a window of this program since the last look */
+static gboolean staged_pointer_moved(StagedSize* st, GtkWidget* w)
+{
+    GdkSeat* seat = gdk_display_get_default_seat(gtk_widget_get_display(w));
+    GdkDevice* ptr = seat ? gdk_seat_get_pointer(seat) : NULL;
+    gint x = 0, y = 0;
+    GdkWindow* win = ptr ? gdk_device_get_window_at_position(ptr, &x, &y) : NULL; /* NULL: not over this program */
+    gboolean moved = st->have_ptr && win && (win != st->last_win || x != st->last_x || y != st->last_y);
+
+    st->have_ptr = TRUE;
+    st->last_win = win;
+    st->last_x = x;
+    st->last_y = y;
+    return moved;
+}
+
+static void staged_set_text(FmTabPage* page, char* text) /* takes the string */
+{
+    g_object_set_data_full(G_OBJECT(page), STATUS_SEL_SIZE_KEY, text, g_free);
+    status_right_update(page);
+}
+
+/* the big call, in one go */
+static void staged_run(FmTabPage* page)
+{
+    gint64 t0 = g_get_monotonic_time();
+    FmFileInfoList* files = fm_folder_view_dup_selected_files(page->folder_view);
+    goffset sum = 0;
+    guint n = files ? fm_file_info_list_get_length(files) : 0;
+    char size_str[128];
+    GList* l;
+
+    if (files)
+    {
+        for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
+            if (!fm_file_info_is_dir(l->data)) /* folders count as 0, see below */
+                sum += fm_file_info_get_size(l->data);
+        fm_file_info_list_unref(files);
+    }
+    fm_file_size_to_str(size_str, sizeof(size_str), sum, fm_config->si_unit);
+    if (sel_profile_on())
+        g_debug("selprof staged: n=%u, collected and added up in %.2f ms", n, SEL_MS_SINCE(t0));
+    staged_set_text(page, g_strdup_printf(_("Selected size: %s"), size_str));
+}
+
+static gboolean staged_tick(gpointer data)
+{
+    FmTabPage* page = data;
+    StagedSize* st = g_object_get_data(G_OBJECT(page), STAGED_KEY);
+    gint64 now = g_get_monotonic_time(), last;
+
+    if (!st || g_source_is_destroyed(g_main_current_source()))
+        return FALSE;
+    if (!page->folder_view)
+    {
+        st->timer = 0;
+        staged_cancel(page);
+        return FALSE;
+    }
+    /* a page that is not shown (another tab) waits, as if there were activity */
+    if (!gtk_widget_get_mapped(GTK_WIDGET(page)) || staged_pointer_moved(st, GTK_WIDGET(page)))
+        st->activity_us = now;
+    last = MAX(st->activity_us, staged_activity_us);
+    if (st->phase == 1)
+    {
+        if (now - last >= STAGED_IDLE_US)
+        {
+            st->phase = 2;
+            st->shown_us = now;
+            staged_set_text(page, g_markup_printf_escaped("<span foreground=\"#DF0824\">%s</span>", _("Calculating Size")));
+        }
+    }
+    else if (last > st->shown_us) /* not idle after all */
+    {
+        st->phase = 1;
+        st->activity_us = now;
+        staged_set_text(page, g_strdup(_("Waiting for idle")));
+    }
+    else if (now - st->shown_us >= STAGED_PAINT_US)
+    {
+        st->timer = 0; /* this source ends with the return */
+        staged_cancel(page);
+        staged_run(page);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void staged_start(FmTabPage* page, gint n_sel)
+{
+    StagedSize* st = g_new0(StagedSize, 1);
+
+    staged_cancel(page);
+    g_object_set_data(G_OBJECT(page), STAGED_N_KEY, GINT_TO_POINTER(n_sel));
+    st->phase = 1;
+    st->activity_us = g_get_monotonic_time();
+    g_object_set_data_full(G_OBJECT(page), STAGED_KEY, st, g_free);
+    st->timer = g_timeout_add_full(G_PRIORITY_DEFAULT, STAGED_POLL_MS, staged_tick,
+                                   g_object_ref(page), g_object_unref);
+}
+
+/* ---- which "selection changed" signals are real ----
+ *
+ * libfm's icon view emits "selection-changed" also when a row of a selected file changes
+ * (a new thumbnail for instance, see exo_icon_view_row_changed()), without the selection
+ * having changed. libfm passes that on as "sel-changed" (at most every 200 ms), and
+ * there is no argument to tell the two apart. But the false ones are emitted from inside
+ * the model's "row-changed" emission, which can be marked: an emission hook runs before the
+ * handlers of the model (the icon view's among them), an "after" handler runs after them.
+ * An emission hook on the icon view's own signal runs before libfm's handler, which calls
+ * our on_folder_view_sel_changed() directly, so that the flags are right by then.
+ * The page remembers whether real and/or false raw signals have arrived since the
+ * last "sel-changed"; the list view (tree selection) does not have false ones. */
+#define RAWSEL_PAGE_KEY "fm-rawsel-page" /* on the icon view: its page */
+#define RAWSEL_REAL_KEY "fm-rawsel-real" /* on the page: a real raw signal since the last handled "sel-changed" */
+#define RAWSEL_SPUR_KEY "fm-rawsel-spur" /* on the page: a false one */
+#define ROWCHG_MARK     "fm-rowchg-after" /* on a model: the "after" handler is connected */
+
+static int rowchg_depth = 0; /* "row-changed" emissions of marked models in progress */
+
+static gboolean rowchg_hook(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    GObject* model = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+
+    if (model && g_object_get_data(model, ROWCHG_MARK))
+        rowchg_depth++;
+    return TRUE;
+}
+
+static void rowchg_after(GtkTreeModel* model, GtkTreePath* path, GtkTreeIter* iter, gpointer data)
+{
+    if (rowchg_depth > 0)
+        rowchg_depth--;
+}
+
+/* the model of the page is marked and gets the "after" handler; not for one that is in the
+   middle of an emission (its after handler would not run for it), the hook only counts the
+   marked ones, so the count stays right either way */
+static void rowchg_ensure_model(FmTabPage* page)
+{
+    GObject* model = page->folder_view ? (GObject*)fm_folder_view_get_model(page->folder_view) : NULL;
+
+    if (model && !g_object_get_data(model, ROWCHG_MARK))
+    {
+        g_object_set_data(model, ROWCHG_MARK, GINT_TO_POINTER(1));
+        g_signal_connect_after(model, "row-changed", G_CALLBACK(rowchg_after), NULL);
+    }
+}
+
+static gboolean rawsel_hook(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    GObject* view = n > 0 ? g_value_get_object(&pv[0]) : NULL;
+    FmTabPage* page = view ? g_object_get_data(view, RAWSEL_PAGE_KEY) : NULL;
+
+    if (page)
+    {
+        rowchg_ensure_model(page);
+        g_object_set_data(G_OBJECT(page), rowchg_depth > 0 ? RAWSEL_SPUR_KEY : RAWSEL_REAL_KEY, GINT_TO_POINTER(1));
+    }
+    return TRUE;
+}
+
+static void rawsel_attach(GtkWidget* w, FmTabPage* page)
+{
+    static gboolean installed = FALSE;
+
+    if (strcmp(G_OBJECT_TYPE_NAME(w), "ExoIconView") != 0)
+        return;
+    if (!installed)
+    {
+        guint id = g_signal_lookup("selection-changed", G_OBJECT_TYPE(w));
+
+        installed = TRUE;
+        if (id)
+            g_signal_add_emission_hook(id, 0, rawsel_hook, NULL, NULL);
+        g_type_default_interface_ref(GTK_TYPE_TREE_MODEL); /* the signal is only known once the interface is set up */
+        id = g_signal_lookup("row-changed", GTK_TYPE_TREE_MODEL);
+        if (id)
+            g_signal_add_emission_hook(id, 0, rowchg_hook, NULL, NULL);
+    }
+    g_object_set_data(G_OBJECT(w), RAWSEL_PAGE_KEY, page);
+}
+
+static void rawsel_detach(GtkWidget* w)
+{
+    g_object_set_data(G_OBJECT(w), RAWSEL_PAGE_KEY, NULL);
+}
+
 extern int fm_sel_size_limit; /* app-config.c */
 
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page)
 {
     cut_note_active_page(page);
+    staged_hooks_install(); /* to know about activity (staged size calculation) */
+    {
+        /* If all the raw signals since the last call were false ones (a row of a selected file
+           has changed, a new thumbnail for instance), the selection is the same. A staged
+           calculation, or its result, with the same number of selected items stays. */
+        gboolean raw_real = g_object_get_data(G_OBJECT(page), RAWSEL_REAL_KEY) != NULL;
+        gboolean raw_spur = g_object_get_data(G_OBJECT(page), RAWSEL_SPUR_KEY) != NULL;
+
+        g_object_set_data(G_OBJECT(page), RAWSEL_REAL_KEY, NULL);
+        g_object_set_data(G_OBJECT(page), RAWSEL_SPUR_KEY, NULL);
+        if (raw_spur && !raw_real && n_sel > 1
+            && n_sel == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(page), STAGED_N_KEY)))
+            return;
+    }
+    g_object_set_data(G_OBJECT(page), STAGED_N_KEY, NULL);
+    staged_cancel(page); /* what was waiting belongs to the previous selection */
+    gboolean prof = sel_profile_on();
+    gboolean want_staged = FALSE;
+    gint64 t_enter = prof ? g_get_monotonic_time() : 0, t_mark = 0;
+    double ms_dup = 0, ms_sum = 0, ms_mod = 0, ms_unref = 0, ms_emit = 0, ms_right = 0;
+    const char* what = "";
     char* msg = page->status_text[FM_STATUS_TEXT_SELECTED_FILES];
     char* right = NULL; /* the size, for the right hand part of the status bar */
     GString *str;
@@ -2034,14 +2352,29 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
             goffset sum;
             GList *l;
             char size_str[128];
+            gboolean shown = n_sel <= fm_sel_size_limit;
 
             g_string_printf(str, ngettext("%d item selected", "%d items selected", n_sel), n_sel);
             /* don't count if too many files are selected, that isn't lightweight
                (Preferences > Advanced; 0: never) */
-            if (n_sel <= fm_sel_size_limit)
+            what = shown ? "shown" : "probe, not shown";
+            if (!shown && fm_sel_size_staged)
+            {
+                right = g_strdup(_("Waiting for idle"));
+                want_staged = TRUE; /* see staged_start() */
+                what = "staged";
+            }
+            if (shown || (prof && !want_staged)) /* when profiling the work is done above the limit too, and thrown away */
             {
                 sum = 0;
+                if (prof)
+                    t_mark = g_get_monotonic_time();
                 files = fm_folder_view_dup_selected_files(fv);
+                if (prof)
+                {
+                    ms_dup = SEL_MS_SINCE(t_mark);
+                    t_mark = g_get_monotonic_time();
+                }
                 for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
                 {
                     /* the size of a folder is not known unless its content is
@@ -2051,23 +2384,38 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
                 }
                 fm_file_size_to_str(size_str, sizeof(size_str), sum,
                                     fm_config->si_unit);
-                right = g_strdup_printf(_("Selected size: %s"), size_str);
-#if FM_CHECK_VERSION(1, 2, 0)
-                /* ---- statusbar plugins support ---- */
-                CHECK_MODULES();
-                for (l = _tab_page_modules; l; l = l->next)
+                if (prof)
                 {
-                    FmTabPageStatusInit *module = l->data;
-                    char *message = module->sel_message(files, n_sel);
-                    if (message && message[0])
-                    {
-                        g_string_append_c(str, ' ');
-                        g_string_append(str, message);
-                    }
-                    g_free(message);
+                    ms_sum = SEL_MS_SINCE(t_mark);
+                    t_mark = g_get_monotonic_time();
                 }
+                if (shown)
+                {
+                    right = g_strdup_printf(_("Selected size: %s"), size_str);
+#if FM_CHECK_VERSION(1, 2, 0)
+                    /* ---- statusbar plugins support ---- */
+                    CHECK_MODULES();
+                    for (l = _tab_page_modules; l; l = l->next)
+                    {
+                        FmTabPageStatusInit *module = l->data;
+                        char *message = module->sel_message(files, n_sel);
+                        if (message && message[0])
+                        {
+                            g_string_append_c(str, ' ');
+                            g_string_append(str, message);
+                        }
+                        g_free(message);
+                    }
 #endif
+                }
+                if (prof)
+                {
+                    ms_mod = SEL_MS_SINCE(t_mark);
+                    t_mark = g_get_monotonic_time();
+                }
                 fm_file_info_list_unref(files);
+                if (prof)
+                    ms_unref = SEL_MS_SINCE(t_mark);
             }
             /* FIXME: can we show some more info on selection?
                that isn't lightweight if a lot of files are selected */
@@ -2077,10 +2425,34 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
     else
         msg = NULL;
     page->status_text[FM_STATUS_TEXT_SELECTED_FILES] = msg;
+    if (prof)
+        t_mark = g_get_monotonic_time();
     g_signal_emit(page, signals[STATUS], 0,
                   (guint)FM_STATUS_TEXT_SELECTED_FILES, msg);
-    g_object_set_data_full(G_OBJECT(page), STATUS_SEL_SIZE_KEY, right, g_free); /* NULL: none */
+    if (prof)
+    {
+        ms_emit = SEL_MS_SINCE(t_mark);
+        t_mark = g_get_monotonic_time();
+    }
+    g_object_set_data_full(G_OBJECT(page), STATUS_SEL_SIZE_KEY, right, g_free); /* NULL: the free space is shown */
     status_right_update(page);
+    if (want_staged)
+        staged_start(page, n_sel);
+    if (prof && n_sel >= 2)
+    {
+        double total = SEL_MS_SINCE(t_enter);
+        double gap = sel_prof_prev_enter ? (t_enter - sel_prof_prev_enter) / 1000.0 : 0;
+
+        ms_right = SEL_MS_SINCE(t_mark);
+        g_debug("selprof tab: n=%d (%s) | collect files %.2f, add up %.2f, plugins %.2f, free list %.2f"
+                " | status text %.2f, status right %.2f"
+                " | handler total %.2f | since previous call %.2f, of which elsewhere (libfm/GTK/drawing) %.2f",
+                n_sel, what, ms_dup, ms_sum, ms_mod, ms_unref, ms_emit, ms_right,
+                total, gap, gap > sel_prof_prev_total ? gap - sel_prof_prev_total : 0.0);
+        sel_prof_prev_total = total;
+    }
+    if (prof)
+        sel_prof_prev_enter = t_enter;
 }
 
 #if FM_CHECK_VERSION(1, 2, 0)
@@ -2653,6 +3025,8 @@ static void thumb_batch_start(FmTabPage* page)
 static void on_view_scrolled(GtkAdjustment* adj, FmTabPage* page)
 {
     ThumbBatch* tb;
+
+    staged_note_activity(); /* scrolling is not idle (staged size calculation) */
 
     if (!page->folder_view)
         return;

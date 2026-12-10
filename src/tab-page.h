@@ -92,6 +92,10 @@ struct _FmTabPageClass
     void (*loaded)(FmTabPage* page);
 };
 
+/* A text of FM_STATUS_TEXT_FS_INFO that starts with this is Pango markup (the colored
+ * "Calculating Size"), anything else is plain text */
+#define FM_STATUS_MARKUP "<span "
+
 /* Side Pane mode extensions */
 #define FM_SP_MODE_MASK 0x1f
 #define FM_SP_HIDE      0x20

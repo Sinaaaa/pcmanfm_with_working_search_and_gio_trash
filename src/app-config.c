@@ -36,7 +36,8 @@ gint fm_folder_veil_ms = 150;
 gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = show it at once */
 gboolean fm_drop_rebuild = TRUE;      /* refresh the file view after a drag and drop ends (tab-page.c) */
 gboolean fm_drop_complete_failed = TRUE; /* key drop_complete_failed: do a drop the system cancelled with an error (tab-page.c) */
-int fm_sel_size_limit = 1000; /* key sel_size_limit: the statusbar shows the size of a selection of up to this many files, 0 = never (tab-page.c) */
+gboolean fm_sel_size_staged = FALSE; /* key sel_size_staged: above the limit, the size of a selection is added up once the program has been idle for a moment (tab-page.c) */
+int fm_sel_size_limit = 500; /* key sel_size_limit: the statusbar shows the size of a selection of up to this many files, 0 = never (tab-page.c) */
 gboolean fm_rubber_ramp = FALSE; /* keys rubber_ramp, rubber_ramp_factor, rubber_ramp_seconds: after that many seconds of uninterrupted autoscrolling the speed is multiplied by the factor (tab-page.c) */
 int fm_rubber_ramp_factor = 3;   /* 2 - 10 */
 int fm_rubber_ramp_secs = 5;     /* 3 - 20 */
@@ -555,7 +556,8 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_drop_rebuild_full = TRUE;
     fm_catfish_on_ctrl_f = FALSE;
     fm_rubber_scroll_speed = 500;
-    fm_sel_size_limit = 1000;
+    fm_sel_size_limit = 500;
+    fm_sel_size_staged = FALSE;
     fm_rubber_ramp = FALSE;
     fm_rubber_ramp_factor = 3;
     fm_rubber_ramp_secs = 5;
@@ -786,6 +788,7 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_rubber_scroll_speed = CLAMP(fm_rubber_scroll_speed, 0, 1000);
     fm_key_file_get_int(kf, "ui", "sel_size_limit", &fm_sel_size_limit);
     fm_sel_size_limit = CLAMP(fm_sel_size_limit, 0, 1000000);
+    fm_key_file_get_bool(kf, "ui", "sel_size_staged", &fm_sel_size_staged);
     fm_key_file_get_bool(kf, "ui", "rubber_ramp", &fm_rubber_ramp);
     fm_key_file_get_int(kf, "ui", "rubber_ramp_factor", &fm_rubber_ramp_factor);
     fm_key_file_get_int(kf, "ui", "rubber_ramp_seconds", &fm_rubber_ramp_secs);
@@ -1362,7 +1365,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "drop_rebuild=%d\ndrop_rebuild_view=%d\ndrop_complete_failed=%d\n", fm_drop_rebuild, fm_drop_rebuild_full, fm_drop_complete_failed);
         g_string_append_printf(buf, "catfish_ctrl_f=%d\n", fm_catfish_on_ctrl_f);
         g_string_append_printf(buf, "rubber_scroll_speed=%d\n", fm_rubber_scroll_speed);
-        g_string_append_printf(buf, "sel_size_limit=%d\n", fm_sel_size_limit);
+        g_string_append_printf(buf, "sel_size_limit=%d\nsel_size_staged=%d\n", fm_sel_size_limit, fm_sel_size_staged);
         g_string_append_printf(buf, "rubber_ramp=%d\nrubber_ramp_factor=%d\nrubber_ramp_seconds=%d\n",
                                fm_rubber_ramp, fm_rubber_ramp_factor, fm_rubber_ramp_secs);
         g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",

@@ -507,7 +507,17 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* 
     GtkAction* act;
     gboolean has_selected = n_sel > 0;
     gboolean can_extract;
+    static int prof = -1; /* PCMANFM_SEL_PROFILE=1: time this handler, see tab-page.c */
+    gint64 t_enter = 0;
 
+    if (prof < 0)
+    {
+        const char* e = g_getenv("PCMANFM_SEL_PROFILE");
+
+        prof = (e && *e && strcmp(e, "0") != 0);
+    }
+    if (prof)
+        t_enter = g_get_monotonic_time();
     if(fv != win->folder_view)
         return;
     act = gtk_ui_manager_get_action(win->ui, "/menubar/EditMenu/Cut");
@@ -552,6 +562,9 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmMainWin* 
     gtk_action_set_sensitive(act, has_selected);
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ToolMenu/ExtractToSubfolder");
     gtk_action_set_sensitive(act, can_extract);
+    if (prof && n_sel >= 2)
+        g_debug("selprof win: n=%d | menu actions and the rest of the window's handler %.2f ms",
+                n_sel, (g_get_monotonic_time() - t_enter) / 1000.0);
 }
 
 static gboolean on_view_key_press_event(FmFolderView* fv, GdkEventKey* evt, FmMainWin* win)
@@ -3339,6 +3352,25 @@ static gboolean on_tab_label_button_pressed(GtkWidget* tab_label, GdkEventButton
     return FALSE;
 }
 
+
+/* The right hand part of the status bar. Plain text, except for a text that starts with
+ * FM_STATUS_MARKUP (the colored "Calculating Size"); nothing to show for NULL or "". */
+static void vol_status_set(FmMainWin* win, const char* text)
+{
+    if (text && *text)
+    {
+        GtkLabel* label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(win->vol_status)));
+
+        if (g_str_has_prefix(text, FM_STATUS_MARKUP))
+            gtk_label_set_markup(label, text);
+        else
+            gtk_label_set_text(label, text);
+        gtk_widget_show(GTK_WIDGET(win->vol_status));
+    }
+    else
+        gtk_widget_hide(GTK_WIDGET(win->vol_status));
+}
+
 static void update_statusbar(FmMainWin* win)
 {
     FmTabPage* page = win->current_page;
@@ -3356,14 +3388,7 @@ static void update_statusbar(FmMainWin* win)
         gtk_statusbar_push(win->statusbar, win->statusbar_ctx2, text);
 
     text = fm_tab_page_get_status_text(page, FM_STATUS_TEXT_FS_INFO);
-    if(text)
-    {
-        GtkLabel* label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(win->vol_status)));
-        gtk_label_set_text(label, text);
-        gtk_widget_show(GTK_WIDGET(win->vol_status));
-    }
-    else
-        gtk_widget_hide(GTK_WIDGET(win->vol_status));
+    vol_status_set(win, text);
 }
 
 gint fm_main_win_add_tab(FmMainWin* win, FmPath* path)
@@ -3831,14 +3856,7 @@ static void on_tab_page_status_text(FmTabPage* page, guint type, const char* sta
             gtk_statusbar_push(win->statusbar, win->statusbar_ctx2, status_text);
         break;
     case FM_STATUS_TEXT_FS_INFO:
-        if(status_text)
-        {
-            GtkLabel* label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(win->vol_status)));
-            gtk_label_set_text(label, status_text);
-            gtk_widget_show(GTK_WIDGET(win->vol_status));
-        }
-        else
-            gtk_widget_hide(GTK_WIDGET(win->vol_status));
+        vol_status_set(win, status_text);
         break;
     }
 }
