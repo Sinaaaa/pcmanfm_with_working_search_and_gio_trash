@@ -1223,6 +1223,39 @@ static void init_rubber_ramp_row(GtkBuilder* builder)
     gtk_widget_show_all(row);
 }
 
+/* "Show the size of a selection of up to [1000] files (0: never)" */
+extern int fm_sel_size_limit; /* app-config.c */
+
+static void on_sel_size_limit_changed(GtkSpinButton* spin, gpointer unused)
+{
+    fm_sel_size_limit = gtk_spin_button_get_value_as_int(spin); /* used from the next selection change on */
+}
+
+static void init_sel_size_limit_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *row, *label, *spin;
+
+    if (!box)
+    {
+        g_warning("pref: no place found for the selection size limit option");
+        return;
+    }
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Show the size of a selection of up to _N files in the status bar (0: never):"));
+    spin = gtk_spin_button_new_with_range(0, 1000000, 100);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), spin);
+    gtk_widget_set_tooltip_text(spin, _("The size is added up every time the selection changes, which takes "
+                                        "longer the more files are selected. Above this many files only the "
+                                        "number of selected items is shown."));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_sel_size_limit);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_sel_size_limit_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), spin, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
+
 /* ---- status bar font / height and the icon sizes of the S/M/L/H buttons ---- */
 
 /* system font at 9 pt: what the status bar uses while no font is set */
@@ -1756,6 +1789,7 @@ static void init_drop_rebuild_row(GtkBuilder* builder) { }
 static void init_search_keys_row(GtkBuilder* builder) { }
 static void init_rubber_speed_row(GtkBuilder* builder) { }
 static void init_rubber_ramp_row(GtkBuilder* builder) { }
+static void init_sel_size_limit_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
 
@@ -1924,6 +1958,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_search_keys_row(builder);
         init_rubber_speed_row(builder);
         init_rubber_ramp_row(builder);
+        init_sel_size_limit_row(builder);
         init_status_and_zoom_rows(builder);
 
         /* 'Layout' tab */

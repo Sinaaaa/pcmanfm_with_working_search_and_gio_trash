@@ -1982,6 +1982,8 @@ static void status_right_update(FmTabPage* page)
                   page->status_text[FM_STATUS_TEXT_FS_INFO]);
 }
 
+extern int fm_sel_size_limit; /* app-config.c */
+
 static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* page)
 {
     cut_note_active_page(page);
@@ -2034,8 +2036,9 @@ static void on_folder_view_sel_changed(FmFolderView* fv, gint n_sel, FmTabPage* 
             char size_str[128];
 
             g_string_printf(str, ngettext("%d item selected", "%d items selected", n_sel), n_sel);
-            /* don't count if too many files are selected, that isn't lightweight */
-            if (n_sel < 1000)
+            /* don't count if too many files are selected, that isn't lightweight
+               (Preferences > Advanced; 0: never) */
+            if (n_sel <= fm_sel_size_limit)
             {
                 sum = 0;
                 files = fm_folder_view_dup_selected_files(fv);
