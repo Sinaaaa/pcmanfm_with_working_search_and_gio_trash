@@ -1238,6 +1238,20 @@ static char* run_entry(UndoEntry* e)
     return NULL;
 }
 
+/* A short desktop notification through notify-send (no shell involved); if it is not
+ * installed, there is none. A new one replaces the previous one instead of stacking. */
+static void undo_notify(const char* text)
+{
+    char* argv[] = { "notify-send", "-a", "pcmanfm", "-t", "3000",
+                     "-h", "boolean:transient:true",
+                     "-h", "string:x-canonical-private-synchronous:pcmanfm-undo",
+                     "pcmanfm", (char*)text, NULL };
+
+    g_spawn_async(NULL, argv, NULL,
+                  G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                  NULL, NULL, NULL, NULL);
+}
+
 void fm_undo_last(GtkWindow* parent)
 {
     UndoEntry* e = g_queue_pop_head(&history);
@@ -1263,6 +1277,30 @@ void fm_undo_last(GtkWindow* parent)
         fm_show_error(parent, _("Undo failed"), msg);
         g_free(msg);
         g_free(problem);
+    }
+    else
+    {
+        char* text;
+
+        if (e->type == UNDO_RENAME && e->from->len == 1 && e->to->len == 1)
+        {
+            char* was = g_file_get_basename(g_ptr_array_index(e->to, 0));
+            char* now = g_file_get_basename(g_ptr_array_index(e->from, 0));
+            char* was_shown = g_filename_display_name(was);
+            char* now_shown = g_filename_display_name(now);
+
+            text = g_strdup_printf(_("Rename undone: %s -> %s"), was_shown, now_shown);
+            g_free(was);
+            g_free(now);
+            g_free(was_shown);
+            g_free(now_shown);
+        }
+        else if (e->type == UNDO_TRASH)
+            text = g_strdup(_("Restored from trash"));
+        else
+            text = g_strdup(_("Moved back"));
+        undo_notify(text);
+        g_free(text);
     }
     entry_free(e); /* done with it, one way or the other */
 }
