@@ -24,6 +24,7 @@
 #include <glib/gi18n.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <stdlib.h>  /* realpath */
 
 #define UNDO_MAX        10 /* how many operations are remembered */
@@ -881,20 +882,131 @@ static FmFileOpOption on_auto_ask_rename(FmFileOpsJob* job, FmFileInfo* src, FmF
     return FM_FILE_OP_RENAME;
 }
 
+/* ---- a copy onto itself is renamed without asking ----
+ *
+ * Pasting a file into the folder it was copied from can only end in "exists", and libfm
+ * then asks (the dialog's Rename stays grey until the name is edited, Overwrite cannot
+ * work on the very same file). The only sensible answer is always the same, so for every
+ * copy job the "ask-rename" handlers of libfm's progress window are silenced and ours
+ * answers instead:
+ *  - if the file that is in the way IS the file being copied (same path, or the same
+ *    device and inode, e.g. the same folder through a symlink or bind mount), it takes the
+ *    next free name like "Paste with Auto Rename" does, without a question;
+ *  - any other conflict goes back to libfm's own dialog: libfm's handlers are switched on
+ *    for the moment and the signal is emitted again, ours switched off meanwhile.
+ * Moves are left alone: libfm refuses to move a file onto itself by itself. */
+#define SMART_KEY "fm-smart-rename"
+
+typedef struct
+{
+    guint sig;       /* the signal id of "ask-rename" */
+    gulong ours;     /* our handler */
+    GArray* ids;     /* gulong: libfm's handlers, blocked */
+} SmartRename;
+
+static void smart_free(gpointer p)
+{
+    SmartRename* sr = p;
+
+    g_array_free(sr->ids, TRUE);
+    g_free(sr);
+}
+
+static gboolean is_same_file(FmFileInfo* src, FmFileInfo* dest)
+{
+    FmPath *a = fm_file_info_get_path(src), *b = fm_file_info_get_path(dest);
+
+    if (!a || !b)
+        return FALSE;
+    if (fm_path_equal(a, b))
+        return TRUE;
+    if (fm_path_is_native(a) && fm_path_is_native(b))
+    {
+        char *sa = fm_path_to_str(a), *sb = fm_path_to_str(b);
+        GStatBuf st1, st2;
+        gboolean same = g_lstat(sa, &st1) == 0 && g_lstat(sb, &st2) == 0
+                        && st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino;
+
+        g_free(sa);
+        g_free(sb);
+        return same;
+    }
+    return FALSE;
+}
+
+static FmFileOpOption on_smart_ask_rename(FmFileOpsJob* job, FmFileInfo* src, FmFileInfo* dest,
+                                          char** new_name, gpointer user_data)
+{
+    SmartRename* sr = user_data;
+    gint ret = 0;
+    guint i;
+
+    if (is_same_file(src, dest))
+    {
+        char* name = auto_free_name(src, dest);
+
+        if (name)
+        {
+            g_free(*new_name);
+            *new_name = name; /* libfm frees it */
+            return FM_FILE_OP_RENAME;
+        }
+    }
+    /* a real conflict: libfm's dialog decides. Its handlers are first in line again while
+       the signal is emitted a second time; ours is off so that it does not answer itself */
+    g_signal_handler_block(job, sr->ours);
+    for (i = 0; i < sr->ids->len; i++)
+        g_signal_handler_unblock(job, g_array_index(sr->ids, gulong, i));
+    g_signal_emit(job, sr->sig, 0, src, dest, new_name, &ret);
+    for (i = 0; i < sr->ids->len; i++)
+        g_signal_handler_block(job, g_array_index(sr->ids, gulong, i));
+    g_signal_handler_unblock(job, sr->ours);
+    return ret;
+}
+
+static void install_smart_rename(FmFileOpsJob* job)
+{
+    guint sig = g_signal_lookup("ask-rename", fm_file_ops_job_get_type());
+    SmartRename* sr;
+    gulong hid;
+
+    if (!sig || g_object_get_data(G_OBJECT(job), SMART_KEY))
+        return;
+    sr = g_new0(SmartRename, 1);
+    sr->sig = sig;
+    sr->ids = g_array_new(FALSE, FALSE, sizeof(gulong));
+    while ((hid = g_signal_handler_find(job, G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_UNBLOCKED,
+                                        sig, 0, NULL, NULL, NULL)) != 0)
+    {
+        g_signal_handler_block(job, hid);
+        g_array_append_val(sr->ids, hid);
+    }
+    if (sr->ids->len == 0) /* nobody asks, nothing to take over or to hand back to */
+    {
+        smart_free(sr);
+        return;
+    }
+    sr->ours = g_signal_connect(job, "ask-rename", G_CALLBACK(on_smart_ask_rename), sr);
+    g_object_set_data_full(G_OBJECT(job), SMART_KEY, sr, smart_free);
+}
+
 static gboolean hook_auto_prepared(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
 {
     GObject* obj = n > 0 ? g_value_get_object(&pv[0]) : NULL;
     FmFileOpsJob* job;
     guint id;
 
-    if (!auto_rename_armed || !obj || !FM_IS_FILE_OPS_JOB(obj))
+    if (!obj || !FM_IS_FILE_OPS_JOB(obj))
         return TRUE;
     job = FM_FILE_OPS_JOB(obj);
     if (job->type != FM_FILE_OP_MOVE && job->type != FM_FILE_OP_COPY)
         return TRUE;
-    if (g_get_monotonic_time() - auto_rename_armed > 5 * G_USEC_PER_SEC)
-    {
+    if (auto_rename_armed && g_get_monotonic_time() - auto_rename_armed > 5 * G_USEC_PER_SEC)
         auto_rename_armed = 0; /* too old: it was meant for another job, if any */
+    if (!auto_rename_armed)
+    {
+        if (job->type == FM_FILE_OP_COPY)
+            install_smart_rename(job);
         return TRUE;
     }
     auto_rename_armed = 0;
