@@ -981,6 +981,31 @@ static void gate_launch(FmFolderView* fv, GtkWidget* top, FmFileInfoList* files,
     g_signal_emit_by_name(fv, "clicked", FM_FV_ACTIVATED, clicked); /* as libfm does after launching */
 }
 
+/* Enter on several selected files: all of them, unless one is a folder, and above
+ * fm_open_confirm_limit files after a question. @clicked: the item that was
+ * activated, if any, only passed on to the "clicked" signal. */
+static void gate_open_selected(FmFolderView* fv, GtkWidget* top, FmFileInfo* clicked)
+{
+    FmFileInfoList* files = fm_folder_view_dup_selected_files(fv);
+    GList* l;
+    gboolean has_dir = FALSE;
+    guint n;
+
+    if (!files)
+        return;
+    n = fm_file_info_list_get_length(files);
+    for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
+        if (fm_file_info_is_dir(FM_FILE_INFO(l->data)))
+        {
+            has_dir = TRUE;
+            break;
+        }
+    if (!has_dir && (fm_open_confirm_limit <= 0 || n <= (guint)fm_open_confirm_limit
+                     || gate_confirm(top, n)))
+        gate_launch(fv, top, files, clicked);
+    fm_file_info_list_unref(files);
+}
+
 static void gate_activated(GtkTreePath* path, FmTabPage* page)
 {
     FmFolderView* fv = page->folder_view;
@@ -1014,23 +1039,8 @@ static void gate_activated(GtkTreePath* path, FmTabPage* page)
             fm_file_info_list_unref(files);
         }
     }
-    else if ((files = fm_folder_view_dup_selected_files(fv)) != NULL)
-    {
-        GList* l;
-        gboolean has_dir = FALSE;
-        guint n = fm_file_info_list_get_length(files);
-
-        for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
-            if (fm_file_info_is_dir(FM_FILE_INFO(l->data)))
-            {
-                has_dir = TRUE;
-                break;
-            }
-        if (!has_dir && (fm_open_confirm_limit <= 0 || n <= (guint)fm_open_confirm_limit
-                         || gate_confirm(top, n)))
-            gate_launch(fv, top, files, fi);
-        fm_file_info_list_unref(files);
-    }
+    else
+        gate_open_selected(fv, top, fi);
     g_object_unref(fv);
 }
 
@@ -1042,6 +1052,29 @@ static void gate_icon_activated(GtkWidget* view, GtkTreePath* path, FmTabPage* p
 static void gate_row_activated(GtkWidget* view, GtkTreePath* path, GtkTreeViewColumn* col, FmTabPage* page)
 {
     gate_activated(path, page);
+}
+
+/* Enter with several files selected. ExoIconView only activates the item that has the
+ * keyboard cursor, and a selection made with a rubber band or Ctrl+A leaves the cursor
+ * unset (until a click or arrow key sets it): then Enter did nothing at all. So the key is
+ * taken here, before the view sees it, whenever two or more files are selected. */
+static gboolean gate_key_press(GtkWidget* view, GdkEventKey* ev, FmTabPage* page)
+{
+    FmFolderView* fv = page->folder_view;
+    GtkWidget* top;
+
+    if (!fv || (ev->keyval != GDK_KEY_Return && ev->keyval != GDK_KEY_KP_Enter
+                && ev->keyval != GDK_KEY_ISO_Enter))
+        return FALSE;
+    if (ev->state & gtk_accelerator_get_default_mod_mask())
+        return FALSE;
+    top = gtk_widget_get_toplevel(GTK_WIDGET(fv));
+    if (fm_folder_view_get_n_selected_files(fv) < 2 || !G_TYPE_CHECK_INSTANCE_TYPE(top, fm_main_win_get_type()))
+        return FALSE;
+    g_object_ref(fv);
+    gate_open_selected(fv, top, NULL);
+    g_object_unref(fv);
+    return TRUE;
 }
 
 static void gate_attach(GtkWidget* w, FmTabPage* page)
@@ -1075,6 +1108,7 @@ static void gate_attach(GtkWidget* w, FmTabPage* page)
     }
     g_object_set_data(G_OBJECT(w), GATE_KEY, GUINT_TO_POINTER(id));
     g_signal_connect(w, name, cb, page);
+    g_signal_connect(w, "key-press-event", G_CALLBACK(gate_key_press), page);
 }
 
 static void gate_detach(GtkWidget* w, FmTabPage* page)
@@ -1086,6 +1120,7 @@ static void gate_detach(GtkWidget* w, FmTabPage* page)
     g_object_set_data(G_OBJECT(w), GATE_KEY, NULL);
     g_signal_handlers_disconnect_by_func(w, gate_icon_activated, page);
     g_signal_handlers_disconnect_by_func(w, gate_row_activated, page);
+    g_signal_handlers_disconnect_by_func(w, gate_key_press, page);
     g_signal_handlers_unblock_matched(w, G_SIGNAL_MATCH_ID, GPOINTER_TO_UINT(id), 0, NULL, NULL, NULL);
 }
 
