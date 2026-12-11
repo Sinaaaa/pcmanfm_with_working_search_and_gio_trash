@@ -119,6 +119,7 @@ static void on_side_width_changed(FmAppConfig* cfg, FmTabPage* page);
 static void on_drag_end_child_added(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void on_drag_end_child_removed(GtkContainer* c, GtkWidget* child, FmTabPage* page);
 static void _detach_drag_end(GtkWidget* w, FmTabPage* page);
+static gboolean open_folder_func(GAppLaunchContext* ctx, GList* folder_infos, gpointer user_data, GError** err);
 static void dnd_install_hooks(void);
 
 #if GTK_CHECK_VERSION(3, 0, 0)
@@ -919,6 +920,175 @@ static void rubber_attach(GtkWidget* w) { }
 static void rubber_detach(GtkWidget* w) { }
 #endif
 
+/* ---- double click and Enter on a selection of several files ----
+ *
+ * libfm opens, on any activation of the view (double click, Enter, single
+ * click mode), the WHOLE selection: fm_folder_view_item_clicked() only looks at
+ * the activated item when nothing is selected. So a double click on one file
+ * of a selection opens all of them, or, depending on whether the view has
+ * already narrowed the selection down to the clicked file, one or a few. With
+ * a selection of thousands of files that freezes the computer.
+ *
+ * The inner view's own activation signal ("item-activated" of the icon views,
+ * "row-activated" of the list) is handled by libfm alone, and "clicked" comes
+ * after the launch, so the handler of libfm is blocked here and a handler of
+ * ours gets the signal instead. With fewer than two files selected it hands
+ * over to libfm unchanged. Otherwise:
+ *  - the pointer (double click, single click mode): only the file under the
+ *    pointer is opened; the selection stays as it is;
+ *  - the keyboard (Enter): all selected files are opened, but nothing if one
+ *    of them is a folder, and above fm_open_confirm_limit files only after a
+ *    confirmation (Preferences > Advanced; 0 = no question).
+ * Which of the two it was is told by the event that is being handled.
+ * Attached to every view that libfm makes, see _attach_drag_end(). */
+
+extern int fm_open_confirm_limit; /* app-config.c */
+
+#define GATE_KEY "fm-activate-gate" /* on the inner view: the id of the signal whose libfm handler is blocked */
+
+static FmFileInfo* gate_info_at(FmFolderView* fv, GtkTreePath* path)
+{
+    FmFolderModel* model = fm_folder_view_get_model(fv);
+    GtkTreeIter it;
+    FmFileInfo* fi = NULL;
+
+    if (model && path && gtk_tree_model_get_iter(GTK_TREE_MODEL(model), &it, path))
+        gtk_tree_model_get(GTK_TREE_MODEL(model), &it, FM_FOLDER_MODEL_COL_INFO, &fi, -1);
+    return fi; /* not a new reference */
+}
+
+static gboolean gate_confirm(GtkWidget* top, guint n)
+{
+    GtkWidget* dlg = gtk_message_dialog_new(GTK_WINDOW(top), GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+                                            GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+                                            ngettext("Open %u selected file?", "Open %u selected files?", n), n);
+    gint resp;
+
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s",
+                                             _("Each of them is opened with its default application."));
+    gtk_dialog_add_buttons(GTK_DIALOG(dlg), _("_Cancel"), GTK_RESPONSE_CANCEL,
+                           _("_Open"), GTK_RESPONSE_OK, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL); /* a second Enter must not confirm */
+    resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    return resp == GTK_RESPONSE_OK;
+}
+
+static void gate_launch(FmFolderView* fv, GtkWidget* top, FmFileInfoList* files, FmFileInfo* clicked)
+{
+    fm_launch_files_simple(GTK_WINDOW(top), NULL, fm_file_info_list_peek_head_link(files),
+                           open_folder_func, top);
+    g_signal_emit_by_name(fv, "clicked", FM_FV_ACTIVATED, clicked); /* as libfm does after launching */
+}
+
+static void gate_activated(GtkTreePath* path, FmTabPage* page)
+{
+    FmFolderView* fv = page->folder_view;
+    GtkWidget* top;
+    GdkEvent* ev;
+    gboolean by_key;
+    FmFileInfo* fi;
+    FmFileInfoList* files;
+
+    if (!fv)
+        return;
+    top = gtk_widget_get_toplevel(GTK_WIDGET(fv));
+    if (fm_folder_view_get_n_selected_files(fv) < 2 || !G_TYPE_CHECK_INSTANCE_TYPE(top, fm_main_win_get_type()))
+    {
+        fm_folder_view_item_clicked(fv, path, FM_FV_ACTIVATED); /* what libfm would have done */
+        return;
+    }
+    ev = gtk_get_current_event();
+    by_key = ev && (ev->type == GDK_KEY_PRESS || ev->type == GDK_KEY_RELEASE);
+    if (ev)
+        gdk_event_free(ev);
+    g_object_ref(fv); /* the dialog runs a main loop */
+    fi = gate_info_at(fv, path);
+    if (!by_key)
+    {
+        if (fi)
+        {
+            files = fm_file_info_list_new();
+            fm_file_info_list_push_tail(files, fi);
+            gate_launch(fv, top, files, fi);
+            fm_file_info_list_unref(files);
+        }
+    }
+    else if ((files = fm_folder_view_dup_selected_files(fv)) != NULL)
+    {
+        GList* l;
+        gboolean has_dir = FALSE;
+        guint n = fm_file_info_list_get_length(files);
+
+        for (l = fm_file_info_list_peek_head_link(files); l; l = l->next)
+            if (fm_file_info_is_dir(FM_FILE_INFO(l->data)))
+            {
+                has_dir = TRUE;
+                break;
+            }
+        if (!has_dir && (fm_open_confirm_limit <= 0 || n <= (guint)fm_open_confirm_limit
+                         || gate_confirm(top, n)))
+            gate_launch(fv, top, files, fi);
+        fm_file_info_list_unref(files);
+    }
+    g_object_unref(fv);
+}
+
+static void gate_icon_activated(GtkWidget* view, GtkTreePath* path, FmTabPage* page)
+{
+    gate_activated(path, page);
+}
+
+static void gate_row_activated(GtkWidget* view, GtkTreePath* path, GtkTreeViewColumn* col, FmTabPage* page)
+{
+    gate_activated(path, page);
+}
+
+static void gate_attach(GtkWidget* w, FmTabPage* page)
+{
+    const char* name;
+    GCallback cb;
+    guint id;
+
+    if (g_object_get_data(G_OBJECT(w), GATE_KEY))
+        return;
+    if (strcmp(G_OBJECT_TYPE_NAME(w), "ExoIconView") == 0)
+    {
+        name = "item-activated";
+        cb = G_CALLBACK(gate_icon_activated);
+    }
+    else if (GTK_IS_TREE_VIEW(w))
+    {
+        name = "row-activated";
+        cb = G_CALLBACK(gate_row_activated);
+    }
+    else
+        return;
+    id = g_signal_lookup(name, G_OBJECT_TYPE(w));
+    /* block what is connected now (libfm's handler); ours is connected after that. If nothing
+       was connected there is nothing to take over: leave the view alone */
+    if (!id || g_signal_handlers_block_matched(w, G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_UNBLOCKED,
+                                               id, 0, NULL, NULL, NULL) == 0)
+    {
+        g_debug("activate gate: no handler of \"%s\" to take over on %s", name, G_OBJECT_TYPE_NAME(w));
+        return;
+    }
+    g_object_set_data(G_OBJECT(w), GATE_KEY, GUINT_TO_POINTER(id));
+    g_signal_connect(w, name, cb, page);
+}
+
+static void gate_detach(GtkWidget* w, FmTabPage* page)
+{
+    gpointer id = g_object_get_data(G_OBJECT(w), GATE_KEY);
+
+    if (!id)
+        return;
+    g_object_set_data(G_OBJECT(w), GATE_KEY, NULL);
+    g_signal_handlers_disconnect_by_func(w, gate_icon_activated, page);
+    g_signal_handlers_disconnect_by_func(w, gate_row_activated, page);
+    g_signal_handlers_unblock_matched(w, G_SIGNAL_MATCH_ID, GPOINTER_TO_UINT(id), 0, NULL, NULL, NULL);
+}
+
 static void _attach_drag_end(GtkWidget* w, FmTabPage* page)
 {
     if (g_object_get_data(G_OBJECT(w), DRAG_END_ATTACHED))
@@ -926,6 +1096,7 @@ static void _attach_drag_end(GtkWidget* w, FmTabPage* page)
     g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, GINT_TO_POINTER(1));
     rubber_attach(w);
     rawsel_attach(w, page);
+    gate_attach(w, page);
     g_signal_connect(w, "drag-end", G_CALLBACK(on_view_drag_end), page);
     if (GTK_IS_CONTAINER(w))
     {
@@ -945,6 +1116,7 @@ static void _detach_drag_end(GtkWidget* w, FmTabPage* page)
     g_object_set_data(G_OBJECT(w), DRAG_END_ATTACHED, NULL);
     rubber_detach(w);
     rawsel_detach(w);
+    gate_detach(w, page);
     g_signal_handlers_disconnect_by_func(w, on_view_drag_end, page);
     g_signal_handlers_disconnect_by_func(w, on_drag_end_child_added, page);
     g_signal_handlers_disconnect_by_func(w, on_drag_end_child_removed, page);

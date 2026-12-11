@@ -1310,6 +1310,40 @@ static void init_sel_size_limit_row(GtkBuilder* builder)
     gtk_widget_show_all(row);
 }
 
+/* "Ask before opening more than [10] selected files with Enter (0: never ask)" */
+extern int fm_open_confirm_limit; /* app-config.c */
+
+static void on_open_confirm_limit_changed(GtkSpinButton* spin, gpointer unused)
+{
+    fm_open_confirm_limit = gtk_spin_button_get_value_as_int(spin); /* used from the next Enter on */
+}
+
+static void init_open_confirm_row(GtkBuilder* builder)
+{
+    GtkWidget *box = find_advanced_box(builder), *row, *label, *spin;
+
+    if (!box)
+    {
+        g_warning("pref: no place found for the open confirmation option");
+        return;
+    }
+    row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    label = gtk_label_new_with_mnemonic(_("Ask before opening more than _N selected files with Enter (0: never ask):"));
+    spin = gtk_spin_button_new_with_range(0, 1000000, 1);
+    gtk_label_set_mnemonic_widget(GTK_LABEL(label), spin);
+    gtk_widget_set_tooltip_text(spin, _("Enter opens all selected files, or nothing if the selection also contains "
+                                        "a folder. Above this many files a confirmation is asked first, so that "
+                                        "a large selection is not opened by accident. A double click opens only "
+                                        "the file under the pointer, whatever is selected."));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), fm_open_confirm_limit);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(on_open_confirm_limit_changed), NULL);
+    gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), spin, FALSE, FALSE, 0);
+    gtk_widget_set_margin_top(row, 6);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    gtk_widget_show_all(row);
+}
+
 /* "[ ] Enable staged size calculation beyond the file limit" */
 extern gboolean fm_sel_size_staged; /* app-config.c */
 
@@ -1875,6 +1909,7 @@ static void init_rubber_speed_row(GtkBuilder* builder) { }
 static void init_rubber_rate_row(GtkBuilder* builder) { }
 static void init_rubber_ramp_row(GtkBuilder* builder) { }
 static void init_sel_size_limit_row(GtkBuilder* builder) { }
+static void init_open_confirm_row(GtkBuilder* builder) { }
 static void init_sel_size_staged_row(GtkBuilder* builder) { }
 static void init_status_and_zoom_rows(GtkBuilder* builder) { }
 #endif
@@ -2046,6 +2081,7 @@ INIT_BOOL(builder, FmConfig, confirm_del, NULL);
         init_rubber_speed_row(builder);
         init_rubber_ramp_row(builder);
         init_sel_size_limit_row(builder);
+        init_open_confirm_row(builder);
         init_sel_size_staged_row(builder);
         init_status_and_zoom_rows(builder);
 
