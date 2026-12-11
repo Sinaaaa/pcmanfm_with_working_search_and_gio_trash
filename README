@@ -36,7 +36,7 @@ Anyway what I have tried to do here with my vibig assistant is to add a config o
 staged size calculation, this will attempt to only do the expensive function call when pcmanfm is idle & there is a real selection change, mostly ignoring the thumbnailer's noise.
 
 Rubberband selection in the regular pcmanfm is extraordinarily buggy. So now my fork has kind if reimplemented this. There are settings in advanced to fine tune this, but imo it turned out
-quite well, it's much smoother & doesn't do the strobic select / deselect spam anymore due to functional file view edge clamping. 
+quite well, it's much smoother -with the occasional frame drop- & doesn't do the strobic select / deselect spam anymore due to functional file view edge clamping. 
 
 
 
