@@ -38,6 +38,16 @@ staged size calculation, this will attempt to only do the expensive function cal
 Rubberband selection in the regular pcmanfm is extraordinarily buggy. So now my fork has kind if reimplemented this. There are settings in advanced to fine tune this, but imo it turned out
 quite well, it's much smoother -with the occasional frame drop- & doesn't do the strobic select / deselect spam anymore due to functional file view edge clamping. 
 
+Originally pcmanfm supposedly opened all files when double clicking a file in a large selection.(there are some inconsisencies & bugs on how this works
+such as if you want to open 10 video files with enter sometimes all 10 open in 10 MPV windows & sometimes just one or three! mpv windows open. (in case of the 1 window scenario
+MPV will have all 10 queued, because it may have recieved it as a list, I'm not sure)
+Anyway I strongly dislike this behavior, because it's easy to accidentally freeze your PC when in a large folder & it's super weird if you have folders too, like pcmanfm
+then is supposed to open all regular files & also open the folders, but it can only open one folder, but which one will that be?
+  Anyway I have made an effort to change this. The new behavior is as follows: 
+1.One file is selected: same behavior as before, obviously
+2. Multiple files are selected, no folders: now double click will only open the double clicked file without changing the selection
+and enter will open all files, but there is a limit above which there will be confirmation window, this limit can be configured in advanced pref..
+3. Multiple files are select, but there are also folders: Pressing Enter in this case does nothing & double clicking will trigger whatever is double clicked & that only still.
 
 
 
