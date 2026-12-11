@@ -670,14 +670,16 @@ static void on_view_drag_end(GtkWidget* widget, GdkDragContext* ctx, FmTabPage* 
  *  - the coordinates of its pointer events are kept inside the visible part of the view,
  *    which keeps libfm from ever starting its own autoscroll, and
  *  - while the pointer is within RUBBER_ZONE pixels of the edge of the view, or beyond it,
- *    the view is scrolled (fm_rubber_scroll_speed pixels per second) fm_rubber_scroll_rate
- *    times per second, from a timer of ours (not tied to the refresh rate of the display;
- *    each step is as long as the time since the last one, so the speed stays the same).
+ *    the view is scrolled (fm_rubber_scroll_speed pixels per second), either once per frame
+ *    of the display (fm_rubber_scroll_sync: a tick callback of the widget's frame clock) or
+ *    fm_rubber_scroll_rate times per second from a timer of ours. Each step is as long as the
+ *    time since the last one, so the speed stays the same.
  *    The scrolling is done inside a synthetic motion event, so that libfm finds the pointer
  *    device when the scroll position changes under the band. */
 #if GTK_CHECK_VERSION(3, 20, 0)
 extern int fm_rubber_scroll_speed; /* app-config.c: pixels per second, 0 = no autoscroll */
-extern int fm_rubber_scroll_rate;  /* steps per second */
+extern int fm_rubber_scroll_rate;  /* steps per second, when not synced */
+extern gboolean fm_rubber_scroll_sync; /* the steps come with the frames of the display instead */
 extern gboolean fm_rubber_ramp;    /* after fm_rubber_ramp_secs seconds of uninterrupted autoscrolling ... */
 extern int fm_rubber_ramp_factor;  /* ... the speed is this many times higher */
 extern int fm_rubber_ramp_secs;
@@ -688,7 +690,8 @@ extern int fm_rubber_ramp_secs;
 typedef struct
 {
     GtkWidget* view;  /* not owned; the running timer holds a reference to it */
-    guint timer;      /* id of the timer, 0: not running */
+    guint timer;      /* id of the timer or tick callback, 0: not running */
+    gboolean synced;  /* it is a tick callback of the frame clock */
     gint64 last_us;   /* time of the last tick, 0: none yet */
     gint64 since_us;  /* time of the first tick of this uninterrupted scrolling */
     int dir_x, dir_y; /* where to scroll: -1, 0, 1 */
@@ -709,7 +712,10 @@ static void rubber_stop(RubberState* st)
         guint id = st->timer;
 
         st->timer = 0;
-        g_source_remove(id); /* releases the reference to the view */
+        if (st->synced)
+            gtk_widget_remove_tick_callback(st->view, id);
+        else
+            g_source_remove(id); /* releases the reference to the view */
     }
 }
 
@@ -725,10 +731,10 @@ static gboolean rubber_can_scroll(GtkAdjustment* adj, int dir)
     return FALSE;
 }
 
-/* fm_rubber_scroll_rate times per second while the pointer is at the edge of the view */
-static gboolean rubber_tick(gpointer data)
+/* one step of the autoscroll, while the pointer is at the edge of the view; @now is the time
+ * in microseconds; FALSE: it is over */
+static gboolean rubber_step(RubberState* st, gint64 now)
 {
-    RubberState* st = data;
     GtkWidget* w = st->view;
     GtkAdjustment *hadj, *vadj;
     GdkSeat* seat;
@@ -736,12 +742,9 @@ static gboolean rubber_tick(gpointer data)
     GdkWindow* bin;
     GdkModifierType mask = 0;
     GdkEvent* ev;
-    gint64 now = g_get_monotonic_time();
     gdouble px, speed = fm_rubber_scroll_speed;
     gint bx = 0, by = 0;
 
-    if (g_source_is_destroyed(g_main_current_source()))
-        return G_SOURCE_REMOVE;
     if (!gtk_widget_get_realized(w) || !gtk_widget_has_grab(w) || speed <= 0)
         goto stop;
     hadj = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(w));
@@ -763,7 +766,7 @@ static gboolean rubber_tick(gpointer data)
     if (!st->last_us) /* the first frame only sets the time */
     {
         st->last_us = st->since_us = now;
-        return G_SOURCE_CONTINUE;
+        return TRUE;
     }
     /* the timer is stopped whenever the scrolling is interrupted (the pointer leaves the
        edge zone, the end is reached, the button is released), so this counts uninterrupted time */
@@ -785,11 +788,25 @@ static gboolean rubber_tick(gpointer data)
     gtk_main_do_event(ev); /* on_rubber_motion() does the scrolling; "current event" is set while it runs */
     rubber_synth = FALSE;
     gdk_event_free(ev);
-    return G_SOURCE_CONTINUE;
+    return TRUE;
 
 stop:
-    st->timer = 0;
-    return G_SOURCE_REMOVE;
+    st->timer = 0; /* the source or callback ends with the return */
+    return FALSE;
+}
+
+/* the timer: fm_rubber_scroll_rate times per second */
+static gboolean rubber_timer_tick(gpointer data)
+{
+    if (g_source_is_destroyed(g_main_current_source()))
+        return G_SOURCE_REMOVE;
+    return rubber_step(data, g_get_monotonic_time());
+}
+
+/* the tick callback: once per frame of the display */
+static gboolean rubber_frame_tick(GtkWidget* w, GdkFrameClock* clock, gpointer data)
+{
+    return rubber_step(data, gdk_frame_clock_get_frame_time(clock));
 }
 
 static void rubber_start(RubberState* st)
@@ -797,10 +814,16 @@ static void rubber_start(RubberState* st)
     if (st->timer)
         return;
     st->last_us = 0;
-    g_object_ref(st->view);
-    st->timer = g_timeout_add_full(G_PRIORITY_DEFAULT,
-                                   MAX(1, (guint)(1000.0 / CLAMP(fm_rubber_scroll_rate, 10, 500) + 0.5)),
-                                   rubber_tick, st, rubber_timer_gone);
+    st->synced = fm_rubber_scroll_sync;
+    if (st->synced)
+        st->timer = gtk_widget_add_tick_callback(st->view, rubber_frame_tick, st, NULL);
+    else
+    {
+        g_object_ref(st->view);
+        st->timer = g_timeout_add_full(G_PRIORITY_DEFAULT,
+                                       MAX(1, (guint)(1000.0 / CLAMP(fm_rubber_scroll_rate, 10, 500) + 0.5)),
+                                       rubber_timer_tick, st, rubber_timer_gone);
+    }
 }
 
 /* keep @pos (a coordinate in the scrolled window of the view) inside the visible part and

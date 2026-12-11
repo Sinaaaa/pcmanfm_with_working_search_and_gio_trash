@@ -41,6 +41,7 @@ int fm_sel_size_limit = 500; /* key sel_size_limit: the statusbar shows the size
 gboolean fm_rubber_ramp = FALSE; /* keys rubber_ramp, rubber_ramp_factor, rubber_ramp_seconds: after that many seconds of uninterrupted autoscrolling the speed is multiplied by the factor (tab-page.c) */
 int fm_rubber_ramp_factor = 3;   /* 2 - 10 */
 int fm_rubber_ramp_secs = 5;     /* 3 - 20 */
+gboolean fm_rubber_scroll_sync = TRUE; /* key rubber_scroll_sync: the autoscroll steps once per frame of the display (GDK frame clock) and ignores the rate below (tab-page.c) */
 int fm_rubber_scroll_rate = 200; /* key rubber_scroll_rate: steps per second of the rubber band autoscroll, 10 - 500 (tab-page.c) */
 int fm_rubber_scroll_speed = 500; /* key rubber_scroll_speed: pixels per second the view scrolls while the rubber band is at its edge, 0 = not (tab-page.c) */
 gboolean fm_catfish_on_ctrl_f = FALSE; /* key catfish_ctrl_f: Ctrl+F opens Catfish and Ctrl+J Find Files, instead of the other way round (main-win.c) */
@@ -558,6 +559,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_catfish_on_ctrl_f = FALSE;
     fm_rubber_scroll_speed = 500;
     fm_rubber_scroll_rate = 200;
+    fm_rubber_scroll_sync = TRUE;
     fm_sel_size_limit = 500;
     fm_sel_size_staged = TRUE;
     fm_rubber_ramp = FALSE;
@@ -790,6 +792,7 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_rubber_scroll_speed = CLAMP(fm_rubber_scroll_speed, 0, 1000);
     fm_key_file_get_int(kf, "ui", "rubber_scroll_rate", &fm_rubber_scroll_rate);
     fm_rubber_scroll_rate = CLAMP(fm_rubber_scroll_rate, 10, 500);
+    fm_key_file_get_bool(kf, "ui", "rubber_scroll_sync", &fm_rubber_scroll_sync);
     fm_key_file_get_int(kf, "ui", "sel_size_limit", &fm_sel_size_limit);
     fm_sel_size_limit = CLAMP(fm_sel_size_limit, 0, 1000000);
     fm_key_file_get_bool(kf, "ui", "sel_size_staged", &fm_sel_size_staged);
@@ -1368,7 +1371,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
                                fm_folder_veil, fm_folder_veil_ms, fm_folder_veil_settle_ms);
         g_string_append_printf(buf, "drop_rebuild=%d\ndrop_rebuild_view=%d\ndrop_complete_failed=%d\n", fm_drop_rebuild, fm_drop_rebuild_full, fm_drop_complete_failed);
         g_string_append_printf(buf, "catfish_ctrl_f=%d\n", fm_catfish_on_ctrl_f);
-        g_string_append_printf(buf, "rubber_scroll_speed=%d\nrubber_scroll_rate=%d\n", fm_rubber_scroll_speed, fm_rubber_scroll_rate);
+        g_string_append_printf(buf, "rubber_scroll_speed=%d\nrubber_scroll_rate=%d\nrubber_scroll_sync=%d\n", fm_rubber_scroll_speed, fm_rubber_scroll_rate, fm_rubber_scroll_sync);
         g_string_append_printf(buf, "sel_size_limit=%d\nsel_size_staged=%d\n", fm_sel_size_limit, fm_sel_size_staged);
         g_string_append_printf(buf, "rubber_ramp=%d\nrubber_ramp_factor=%d\nrubber_ramp_seconds=%d\n",
                                fm_rubber_ramp, fm_rubber_ramp_factor, fm_rubber_ramp_secs);

@@ -1174,9 +1174,17 @@ static void on_rubber_rate_changed(GtkSpinButton* spin, gpointer unused)
     fm_rubber_scroll_rate = gtk_spin_button_get_value_as_int(spin); /* used the next time an autoscroll starts */
 }
 
+extern gboolean fm_rubber_scroll_sync; /* app-config.c */
+
+static void on_rubber_sync_toggled(GtkToggleButton* btn, GtkWidget* rate_row)
+{
+    fm_rubber_scroll_sync = gtk_toggle_button_get_active(btn); /* used the next time an autoscroll starts */
+    gtk_widget_set_sensitive(rate_row, !fm_rubber_scroll_sync); /* the rate is only used when not synced */
+}
+
 static void init_rubber_rate_row(GtkBuilder* builder)
 {
-    GtkWidget *box = find_advanced_box(builder), *row, *label, *spin;
+    GtkWidget *box = find_advanced_box(builder), *row, *label, *spin, *sync;
 
     if (!box)
     {
@@ -1194,7 +1202,20 @@ static void init_rubber_rate_row(GtkBuilder* builder)
     g_signal_connect(spin, "value-changed", G_CALLBACK(on_rubber_rate_changed), NULL);
     gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(row), spin, FALSE, FALSE, 0);
-    gtk_widget_set_margin_top(row, 6);
+
+    sync = gtk_check_button_new_with_mnemonic(_("S_ync rubber band autoscroll to the screen refresh"));
+    gtk_widget_set_tooltip_text(sync, _("On: the view moves once per frame of the display (GDK's frame clock), "
+                                        "and the refresh rate below is not used. Off: the view moves at the "
+                                        "rate below, whatever the display does. Takes effect the next time an "
+                                        "autoscroll starts."));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(sync), fm_rubber_scroll_sync);
+    gtk_widget_set_sensitive(row, !fm_rubber_scroll_sync);
+    g_signal_connect(sync, "toggled", G_CALLBACK(on_rubber_sync_toggled), row);
+    gtk_widget_set_margin_top(sync, 6);
+    gtk_box_pack_start(GTK_BOX(box), sync, FALSE, FALSE, 0);
+    gtk_widget_show_all(sync);
+
+    gtk_widget_set_margin_top(row, 3);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     gtk_widget_show_all(row);
 }
