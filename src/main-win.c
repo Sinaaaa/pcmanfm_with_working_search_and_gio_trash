@@ -399,6 +399,7 @@ static void update_folder_marks_menu(FmMainWin* win)
     int n_sel = 0;
     GtkAction* act;
     GtkWidget* item;
+    int pi;
 
     if (files)
     {
@@ -425,7 +426,9 @@ static void update_folder_marks_menu(FmMainWin* win)
     act = gtk_ui_manager_get_action(win->ui, "/menubar/ViewMenu/FolderMarks/MarkClear");
     if (act)
         gtk_action_set_sensitive(act, any_marked);
-    item = gtk_ui_manager_get_widget(win->ui, "/menubar/ViewMenu/FolderMarks");
+    for (pi = 0; pi < 2; pi++) /* the View menu and the menu of the file view */
+    {
+    item = gtk_ui_manager_get_widget(win->ui, pi ? "/FileViewPopup/FolderMarks" : "/menubar/ViewMenu/FolderMarks");
     item = item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(item)) : NULL;
     if (item)
     {
@@ -445,6 +448,7 @@ static void update_folder_marks_menu(FmMainWin* win)
             gtk_widget_queue_draw(strip);
         }
         g_list_free(kids);
+    }
     }
 }
 
@@ -1759,6 +1763,408 @@ static void no_scroll_overshoot_setup(void)
 }
 #endif
 
+/* ---- the menu of the file view (right click) ----
+ *
+ * libfm builds and shows its own file / folder menu from inside its button handler of the
+ * view, when the folder view has a "popup" (fm_folder_view_add_popup(), which we need for
+ * opening files too). Without a popup it only emits "clicked" with FM_FV_CONTEXT_MENU, and
+ * that is what we want: it has done the selecting of the item under the pointer by then.
+ * So, for the right button press on the inner view of a file view only, the popup is taken
+ * away by an emission hook, which runs before any handler of the view, and put back again
+ * when libfm is done: in on_folder_view_clicked(), and in an idle as the safety net (when
+ * libfm returns early, nothing is emitted).
+ * The menu itself is "/FileViewPopup" (see ctx_menu_xml in main-win-ui.c). It is shown with its top left
+ * corner at the pointer, but never outside of the visible part of the file view - the same
+ * area that the rubber band is kept in. A menu that is wider or taller than that starts at
+ * the left or the top edge of the area instead.
+ * fm_classic_context_menu (Preferences > Advanced) leaves it all to libfm. */
+extern gboolean fm_classic_context_menu; /* app-config.c */
+
+#define CTX_MENU_KEY  "fm-ctx-menu"       /* on the main window: the menu */
+#define CTX_POS_KEY   "fm-ctx-menu-pos"   /* on the menu: where to put it */
+#define CTX_STASH_KEY "fm-ctx-popup-stash" /* on the folder view: libfm's popup, taken away */
+
+typedef struct
+{
+    GdkRectangle area;     /* the visible part of the file view, in screen coordinates */
+    gboolean have_area;
+    int x, y;              /* where the pointer was */
+} CtxPos;
+
+/* the color strips and the two entries below them, in the "FolderMarks" submenu at @path */
+static void fill_marks_menu(GtkUIManager* ui, const char* path, FmMainWin* win)
+{
+#if GTK_CHECK_VERSION(3, 0, 0)
+    GtkWidget* marks_item = gtk_ui_manager_get_widget(ui, path);
+    GtkWidget* marks_menu = marks_item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(marks_item)) : NULL;
+    GtkWidget* item;
+    int mi;
+
+    for (mi = 0; marks_menu && mi < fm_folder_marks_n_colors(); mi++)
+    {
+        GtkWidget* strip = gtk_drawing_area_new();
+        gpointer color = GUINT_TO_POINTER(fm_folder_marks_color(mi));
+
+        item = gtk_menu_item_new();
+        gtk_widget_set_size_request(strip, 172, 14);
+        gtk_widget_set_halign(strip, GTK_ALIGN_START);
+        gtk_widget_set_hexpand(strip, FALSE);
+        gtk_widget_set_margin_top(strip, 2);
+        gtk_widget_set_margin_bottom(strip, 2);
+        gtk_widget_set_margin_start(strip, 3);
+        gtk_widget_set_margin_end(strip, 3);
+        g_object_set_data(G_OBJECT(strip), "fm-mark-color", color);
+        g_object_set_data(G_OBJECT(item), "fm-mark-color", color);
+        g_signal_connect(strip, "draw", G_CALLBACK(on_mark_strip_draw), NULL);
+        g_signal_connect(item, "activate", G_CALLBACK(on_folder_mark_set), win);
+        gtk_container_add(GTK_CONTAINER(item), strip);
+        gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+        gtk_widget_show_all(item);
+    }
+    if (marks_menu)
+    {
+        item = gtk_separator_menu_item_new();
+        gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+        gtk_widget_show(item);
+        item = gtk_menu_item_new_with_label(_("Show marks.conf"));
+        g_signal_connect(item, "activate", G_CALLBACK(on_show_marks_file), win);
+        gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+        gtk_widget_show(item);
+        item = gtk_menu_item_new_with_label(_("Scrub marks.conf"));
+        g_signal_connect(item, "activate", G_CALLBACK(on_scrub_marks_file), win);
+        gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
+        gtk_widget_show(item);
+    }
+#endif
+}
+
+/* ---- the font of the menu (Preferences > Display) ----
+ * Every menu of ours (and the submenus, which are windows of their own) carries the class
+ * "fm-ctx-menu", which a screen wide provider gives the font; see menubar_tag_menu(). */
+extern char* fm_ctxmenu_font; /* app-config.c */
+static GtkCssProvider* ctxmenu_provider = NULL;
+
+static void ctxmenu_style_reload(void)
+{
+    char *font, *css;
+
+    if (!ctxmenu_provider)
+        return;
+    font = font_to_css(fm_ctxmenu_font, 0, TRUE); /* no font set: the theme's */
+    css = g_strdup_printf(".fm-ctx-menu, .fm-ctx-menu menuitem, .fm-ctx-menu menuitem label {%s}", font);
+    gtk_css_provider_load_from_data(ctxmenu_provider, css, -1, NULL);
+    g_free(css);
+    g_free(font);
+}
+
+static void ctx_tag_menu(GtkWidget* menu)
+{
+    GList *children, *l;
+
+    if (!GTK_IS_MENU_SHELL(menu))
+        return;
+    if (GTK_IS_MENU(menu))
+        gtk_style_context_add_class(gtk_widget_get_style_context(menu), "fm-ctx-menu");
+    children = gtk_container_get_children(GTK_CONTAINER(menu));
+    for (l = children; l; l = l->next)
+        if (GTK_IS_MENU_ITEM(l->data))
+        {
+            GtkWidget* sub = gtk_menu_item_get_submenu(GTK_MENU_ITEM(l->data));
+
+            if (sub)
+                ctx_tag_menu(sub);
+        }
+    g_list_free(children);
+}
+
+/* "changed::ctxmenu_style" (Preferences > Display) */
+static void on_ctxmenu_style_changed(FmAppConfig* cfg, FmMainWin* win)
+{
+    ctxmenu_style_reload();
+}
+
+/* ---- "Open" and "Open With" of libfm's file menu ----
+ * Each time the menu is shown for files, libfm's own menu is made for them (FmFileMenu, the
+ * very thing it shows on a right click) and its entries between "Open" and "Add to Bookmarks"
+ * are moved to the top of ours: "Open", the applications that can open all the selected files
+ * (in a submenu if there are many) and "Open With...". They work as they do there, as they
+ * are libfm's. Their owner, the FmFileMenu, has to stay until the item is activated, which
+ * is after the menu has gone, so it is kept until the next time the menu is shown. */
+#define CTX_GRAFT_KEY "fm-ctx-graft"
+
+typedef struct
+{
+    FmFileMenu* fmenu;
+    GList* items; /* the widgets that are in our menu now (not owned) */
+} CtxGraft;
+
+static gboolean ctx_open_folders(GAppLaunchContext* ctx, GList* folder_infos, gpointer user_data, GError** err)
+{
+    FmMainWin* win = FM_MAIN_WIN(user_data);
+    GList* l = folder_infos;
+
+    if (!l)
+        return TRUE;
+    fm_main_win_chdir(win, fm_file_info_get_path(FM_FILE_INFO(l->data)));
+    for (l = l->next; l; l = l->next)
+        fm_main_win_add_tab(win, fm_file_info_get_path(FM_FILE_INFO(l->data)));
+    return TRUE;
+}
+
+static void ctx_graft_clear(GtkWidget* menu)
+{
+    CtxGraft* g = g_object_get_data(G_OBJECT(menu), CTX_GRAFT_KEY);
+    GList* l;
+
+    if (!g)
+        return;
+    for (l = g->items; l; l = l->next)
+        gtk_container_remove(GTK_CONTAINER(menu), GTK_WIDGET(l->data)); /* destroys it */
+    g_list_free(g->items);
+    g->items = NULL;
+    if (g->fmenu)
+    {
+        fm_file_menu_destroy(g->fmenu);
+        g->fmenu = NULL;
+    }
+}
+
+static void ctx_graft_build(FmMainWin* win, GtkWidget* menu, FmFolderView* fv)
+{
+    CtxGraft* g = g_object_get_data(G_OBJECT(menu), CTX_GRAFT_KEY);
+    FmFileInfoList* files;
+    GtkWidget *open_w, *end_w, *sep;
+    GList *kids, *l, *pick = NULL;
+    gboolean inside = FALSE;
+    int pos = 0;
+
+    if (!g)
+    {
+        g = g_new0(CtxGraft, 1);
+        g_object_set_data_full(G_OBJECT(menu), CTX_GRAFT_KEY, g, g_free);
+    }
+    ctx_graft_clear(menu);
+    files = fm_folder_view_dup_selected_files(fv);
+    if (!files)
+        return; /* the empty space of the folder: nothing to open */
+    g->fmenu = fm_file_menu_new_for_files(GTK_WINDOW(win), files, fm_folder_view_get_cwd(fv), FALSE);
+    fm_file_info_list_unref(files);
+    if (!g->fmenu)
+        return;
+    fm_file_menu_set_folder_func(g->fmenu, ctx_open_folders, win);
+    open_w = gtk_ui_manager_get_widget(fm_file_menu_get_ui(g->fmenu), "/popup/Open");
+    end_w = gtk_ui_manager_get_widget(fm_file_menu_get_ui(g->fmenu), "/popup/AddBookmark");
+    if (!open_w || !end_w)
+        return;
+    kids = gtk_container_get_children(GTK_CONTAINER(fm_file_menu_get_menu(g->fmenu)));
+    for (l = kids; l; l = l->next)
+    {
+        GtkWidget* w = l->data;
+
+        if (w == end_w)
+            break;
+        if (w == open_w)
+            inside = TRUE;
+        if (inside && !GTK_IS_SEPARATOR_MENU_ITEM(w) && gtk_widget_get_visible(w))
+            pick = g_list_prepend(pick, w);
+    }
+    g_list_free(kids);
+    pick = g_list_reverse(pick);
+    for (l = pick; l; l = l->next)
+    {
+        GtkWidget* w = g_object_ref(l->data);
+
+        gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(w)), w);
+        gtk_menu_shell_insert(GTK_MENU_SHELL(menu), w, pos++);
+        g->items = g_list_append(g->items, w);
+        g_object_unref(w);
+    }
+    if (pick)
+    {
+        sep = gtk_separator_menu_item_new();
+        gtk_widget_show(sep);
+        gtk_menu_shell_insert(GTK_MENU_SHELL(menu), sep, pos);
+        g->items = g_list_append(g->items, sep);
+    }
+    g_list_free(pick);
+}
+
+static void ctx_menu_init(FmMainWin* win, GtkUIManager* ui)
+{
+    GError* err = NULL;
+    GtkWidget* menu;
+    GdkScreen* screen = gtk_widget_get_screen(GTK_WIDGET(win));
+
+    if (!gtk_ui_manager_add_ui_from_string(ui, ctx_menu_xml, -1, &err))
+    {
+        g_warning("context menu: %s", err ? err->message : "the menu could not be made");
+        g_clear_error(&err);
+    }
+    menu = gtk_ui_manager_get_widget(ui, "/FileViewPopup");
+    if (!menu || !GTK_IS_MENU(menu))
+        return;
+    gtk_menu_attach_to_widget(GTK_MENU(menu), GTK_WIDGET(win), NULL);
+    g_signal_connect(menu, "show", G_CALLBACK(on_view_menu_show), win); /* the marks strips */
+    g_object_set_data(G_OBJECT(win), CTX_MENU_KEY, menu);
+    if (!ctxmenu_provider && screen)
+    {
+        ctxmenu_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(ctxmenu_provider),
+                                                  GTK_STYLE_PROVIDER_PRIORITY_USER);
+    }
+    ctxmenu_style_reload();
+    g_signal_connect(app_config, "changed::ctxmenu_style", G_CALLBACK(on_ctxmenu_style_changed), win);
+}
+
+/* take libfm's popup away from the folder view (@fv) for the moment */
+static void ctx_popup_stash(GObject* fv)
+{
+    GQuark q = g_quark_try_string("popup-menu");
+    gpointer popup = q ? g_object_steal_qdata(fv, q) : NULL;
+
+    if (popup)
+        g_object_set_data(fv, CTX_STASH_KEY, popup);
+}
+
+/* ... and give it back. Harmless when it is not stashed. */
+static void ctx_popup_restore(GObject* fv)
+{
+    gpointer popup = g_object_steal_data(fv, CTX_STASH_KEY);
+
+    if (popup)
+        g_object_set_qdata(fv, g_quark_from_static_string("popup-menu"), popup);
+}
+
+static gboolean ctx_restore_idle(gpointer fv)
+{
+    ctx_popup_restore(G_OBJECT(fv));
+    return G_SOURCE_REMOVE;
+}
+
+/* before every handler of "button-press-event" of every widget: right button on the inner
+ * view of a file view of a window that has our menu */
+static gboolean ctx_press_hook(GSignalInvocationHint* ihint, guint n, const GValue* pv, gpointer data)
+{
+    GtkWidget *w, *par;
+    GdkEvent* ev;
+
+    if (fm_classic_context_menu || n < 2)
+        return TRUE;
+    ev = g_value_get_boxed(&pv[1]);
+    if (!ev || ev->type != GDK_BUTTON_PRESS || ev->button.button != 3)
+        return TRUE;
+    w = g_value_get_object(&pv[0]);
+    par = w ? gtk_widget_get_parent(w) : NULL;
+    if (!par || !G_TYPE_CHECK_INSTANCE_TYPE(par, fm_folder_view_get_type())
+        || !GTK_IS_BIN(par) || gtk_bin_get_child(GTK_BIN(par)) != w)
+        return TRUE; /* not the view itself: a column header, a scroll bar, ... */
+    if (!g_object_get_data(G_OBJECT(gtk_widget_get_toplevel(par)), CTX_MENU_KEY))
+        return TRUE; /* no menu of ours there: libfm's stays */
+    ctx_popup_stash(G_OBJECT(par));
+    g_idle_add_full(G_PRIORITY_HIGH, ctx_restore_idle, g_object_ref(par), g_object_unref);
+    return TRUE;
+}
+
+static void ctx_hook_install(void)
+{
+    static gboolean done = FALSE;
+
+    if (done)
+        return;
+    done = TRUE;
+    g_signal_add_emission_hook(g_signal_lookup("button-press-event", GTK_TYPE_WIDGET), 0,
+                               ctx_press_hook, NULL, NULL);
+}
+
+/* the top left corner of @w on the screen, and its size */
+static gboolean ctx_widget_rect(GtkWidget* w, GdkRectangle* r)
+{
+    GdkWindow* gw = gtk_widget_get_window(w);
+    GtkAllocation a;
+    int ox, oy;
+
+    if (!gw)
+        return FALSE;
+    gtk_widget_get_allocation(w, &a);
+    gdk_window_get_origin(gw, &ox, &oy);
+    if (!gtk_widget_get_has_window(w)) /* it shares the window of its parent */
+    {
+        ox += a.x;
+        oy += a.y;
+    }
+    r->x = ox;
+    r->y = oy;
+    r->width = a.width;
+    r->height = a.height;
+    return TRUE;
+}
+
+static void ctx_menu_position(GtkMenu* menu, gint* x, gint* y, gboolean* push_in, gpointer data)
+{
+    CtxPos* p = data;
+    GtkRequisition min, nat;
+    int w, h;
+
+    gtk_widget_get_preferred_size(GTK_WIDGET(menu), &min, &nat);
+    w = nat.width;
+    h = nat.height;
+    *x = p->x;
+    *y = p->y;
+    if (p->have_area)
+    {
+        /* first the far edge, then the near one: what does not fit starts at the near one */
+        if (*x + w > p->area.x + p->area.width)
+            *x = p->area.x + p->area.width - w;
+        if (*x < p->area.x)
+            *x = p->area.x;
+        if (*y + h > p->area.y + p->area.height)
+            *y = p->area.y + p->area.height - h;
+        if (*y < p->area.y)
+            *y = p->area.y;
+    }
+    *push_in = FALSE;
+}
+
+/* @fi: the item that was clicked, NULL for the empty space. Not used yet by the menu, which
+ * is the same for both; the selection is already what it should be. */
+static void ctx_menu_show(FmMainWin* win, FmFolderView* fv, FmFileInfo* fi)
+{
+    GtkWidget* menu = g_object_get_data(G_OBJECT(win), CTX_MENU_KEY);
+    GtkWidget* inner = GTK_IS_BIN(fv) ? gtk_bin_get_child(GTK_BIN(fv)) : NULL;
+    GdkEvent* ev = gtk_get_current_event();
+    CtxPos* pos;
+    guint button = 0;
+    guint32 time = gtk_get_current_event_time();
+
+    if (!menu)
+        return;
+    pos = g_object_get_data(G_OBJECT(menu), CTX_POS_KEY);
+    if (!pos)
+    {
+        pos = g_new0(CtxPos, 1);
+        g_object_set_data_full(G_OBJECT(menu), CTX_POS_KEY, pos, g_free);
+    }
+    pos->have_area = inner && ctx_widget_rect(inner, &pos->area);
+    if (ev && (ev->type == GDK_BUTTON_PRESS || ev->type == GDK_BUTTON_RELEASE))
+    {
+        pos->x = (int)ev->button.x_root;
+        pos->y = (int)ev->button.y_root;
+        button = ev->button.button;
+    }
+    else if (pos->have_area) /* not from a click: the middle of the view */
+    {
+        pos->x = pos->area.x + pos->area.width / 2;
+        pos->y = pos->area.y + pos->area.height / 2;
+    }
+    else
+        pos->x = pos->y = 0;
+    if (ev)
+        gdk_event_free(ev);
+    ctx_graft_build(win, menu, fv);
+    ctx_tag_menu(menu);
+    gtk_menu_popup(GTK_MENU(menu), NULL, NULL, ctx_menu_position, pos, button, time); /* "show" updates the marks */
+}
+
 static void fm_main_win_init(FmMainWin *win)
 {
     GtkBox *vbox;
@@ -1916,8 +2322,10 @@ static void fm_main_win_init(FmMainWin *win)
 #if FM_CHECK_VERSION(1, 2, 0)
     /* add ui generated above */
     gtk_ui_manager_add_ui_from_string(ui, xml->str, xml->len, NULL);
+    ctx_menu_init(win, ui);
     g_string_free(xml, TRUE);
 #else
+    ctx_menu_init(win, ui);
     act = gtk_ui_manager_get_action(ui, "/menubar/ViewMenu/FolderView/IconView");
     win->first_view_mode = GTK_RADIO_ACTION(act);
     act = gtk_ui_manager_get_action(ui, "/menubar/ViewMenu/SidePane/Places");
@@ -1936,51 +2344,10 @@ static void fm_main_win_init(FmMainWin *win)
         if (view_menu)
             g_signal_connect(view_menu, "show", G_CALLBACK(on_view_menu_show), win);
     }
-#if GTK_CHECK_VERSION(3, 0, 0)
     /* the color strips, one per palette entry, below "Clear" and the separator */
-    {
-        GtkWidget* marks_item = gtk_ui_manager_get_widget(ui, "/menubar/ViewMenu/FolderMarks");
-        GtkWidget* marks_menu = marks_item ? gtk_menu_item_get_submenu(GTK_MENU_ITEM(marks_item)) : NULL;
-        int mi;
-
-        for (mi = 0; marks_menu && mi < fm_folder_marks_n_colors(); mi++)
-        {
-            GtkWidget* item = gtk_menu_item_new();
-            GtkWidget* strip = gtk_drawing_area_new();
-            gpointer color = GUINT_TO_POINTER(fm_folder_marks_color(mi));
-
-            gtk_widget_set_size_request(strip, 172, 14);
-            gtk_widget_set_halign(strip, GTK_ALIGN_START);
-            gtk_widget_set_hexpand(strip, FALSE);
-            gtk_widget_set_margin_top(strip, 2);
-            gtk_widget_set_margin_bottom(strip, 2);
-            gtk_widget_set_margin_start(strip, 3);
-            gtk_widget_set_margin_end(strip, 3);
-            g_object_set_data(G_OBJECT(strip), "fm-mark-color", color);
-            g_object_set_data(G_OBJECT(item), "fm-mark-color", color);
-            g_signal_connect(strip, "draw", G_CALLBACK(on_mark_strip_draw), NULL);
-            g_signal_connect(item, "activate", G_CALLBACK(on_folder_mark_set), win);
-            gtk_container_add(GTK_CONTAINER(item), strip);
-            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
-            gtk_widget_show_all(item);
-        }
-        if (marks_menu)
-        {
-            GtkWidget* item = gtk_separator_menu_item_new();
-
-            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
-            gtk_widget_show(item);
-            item = gtk_menu_item_new_with_label(_("Show marks.conf"));
-            g_signal_connect(item, "activate", G_CALLBACK(on_show_marks_file), win);
-            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
-            gtk_widget_show(item);
-            item = gtk_menu_item_new_with_label(_("Scrub marks.conf"));
-            g_signal_connect(item, "activate", G_CALLBACK(on_scrub_marks_file), win);
-            gtk_menu_shell_append(GTK_MENU_SHELL(marks_menu), item);
-            gtk_widget_show(item);
-        }
-    }
-#endif
+    fill_marks_menu(ui, "/menubar/ViewMenu/FolderMarks", win);
+    fill_marks_menu(ui, "/FileViewPopup/FolderMarks", win);
+    ctx_hook_install();
     act = gtk_ui_manager_get_action(ui, "/menubar/ViewMenu/SidePane/ShowSidePane");
     gtk_toggle_action_set_active(GTK_TOGGLE_ACTION(act),
                                  (app_config->side_pane_mode & FM_SP_HIDE) == 0);
@@ -2220,6 +2587,7 @@ static void fm_main_win_destroy(GtkObject *object)
         g_signal_handlers_disconnect_by_func(app_config, on_toolbar_style_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_tabs_style_changed, win);
 #endif
+        g_signal_handlers_disconnect_by_func(app_config, on_ctxmenu_style_changed, win);
         g_signal_handlers_disconnect_by_func(app_config, on_always_show_tabs_changed, win);
 
         gtk_window_group_remove_window(win->win_group, GTK_WINDOW(win));
@@ -3813,6 +4181,13 @@ static void on_size_default(GtkAction *act, FmMainWin *win)
 /* This callback is only connected to folder view of current active tab page. */
 static void on_folder_view_clicked(FmFolderView* fv, FmFolderViewClickType type, FmFileInfo* fi, FmMainWin* win)
 {
+    if (type == FM_FV_CONTEXT_MENU)
+    {
+        ctx_popup_restore(G_OBJECT(fv)); /* libfm is done with it, see ctx_press_hook() */
+        if (!fm_classic_context_menu && g_object_get_data(G_OBJECT(win), CTX_MENU_KEY))
+            ctx_menu_show(win, fv, fi);
+        return;
+    }
     if(fv != win->folder_view)
         return;
 

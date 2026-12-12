@@ -37,6 +37,7 @@ gint fm_startup_veil_ms = 300; /* fade-in time of the veiled view in ms; 0 = sho
 gboolean fm_drop_rebuild = TRUE;      /* refresh the file view after a drag and drop ends (tab-page.c) */
 gboolean fm_drop_complete_failed = TRUE; /* key drop_complete_failed: do a drop the system cancelled with an error (tab-page.c) */
 gboolean fm_sel_size_staged = TRUE; /* key sel_size_staged: above the limit, the size of a selection is added up once the program has been idle for a moment (tab-page.c) */
+gboolean fm_classic_context_menu = FALSE; /* key classic_context_menu: right click shows libfm's own file and folder menus instead of ours (main-win.c) */
 int fm_open_confirm_limit = 10; /* key open_confirm_limit: Enter on more selected files than this asks first, 0 = never asks (tab-page.c) */
 int fm_sel_size_limit = 500; /* key sel_size_limit: the statusbar shows the size of a selection of up to this many files, 0 = never (tab-page.c) */
 gboolean fm_rubber_ramp = FALSE; /* keys rubber_ramp, rubber_ramp_factor, rubber_ramp_seconds: after that many seconds of uninterrupted autoscrolling the speed is multiplied by the factor (tab-page.c) */
@@ -58,6 +59,7 @@ char* fm_location_font = NULL; /* font of the location bar; NULL = the theme's *
 gint fm_toolbar_icon_size = 0; /* pixel size of the toolbar icons and size buttons; 0 = the theme's */
 char* fm_tabs_font = NULL; /* font of the tab labels; NULL = the theme's */
 gint fm_tab_height = 0; /* height of the tabs in pixels; 0 = the theme's */
+char* fm_ctxmenu_font = NULL; /* font of the right click menu of the file view; NULL = the theme's */
 char* fm_menubar_font = NULL; /* font of the menu titles (File, Edit, ...); NULL = the theme's */
 guint fm_cut_label_rgb = 0x000000; /* label color of files that are cut (waiting to be pasted), 0xRRGGBB */
 
@@ -563,6 +565,7 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_rubber_scroll_sync = TRUE;
     fm_sel_size_limit = 500;
     fm_open_confirm_limit = 10;
+    fm_classic_context_menu = FALSE;
     fm_sel_size_staged = TRUE;
     fm_rubber_ramp = FALSE;
     fm_rubber_ramp_factor = 3;
@@ -574,6 +577,8 @@ static void fm_app_config_init(FmAppConfig *cfg)
     fm_statusbar_height = 0;
     g_free(fm_menubar_font);
     fm_menubar_font = NULL;
+    g_free(fm_ctxmenu_font);
+    fm_ctxmenu_font = NULL;
     g_free(fm_location_font);
     fm_location_font = NULL;
     fm_toolbar_icon_size = 0;
@@ -798,6 +803,7 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
     fm_key_file_get_int(kf, "ui", "sel_size_limit", &fm_sel_size_limit);
     fm_sel_size_limit = CLAMP(fm_sel_size_limit, 0, 1000000);
     fm_key_file_get_int(kf, "ui", "open_confirm_limit", &fm_open_confirm_limit);
+    fm_key_file_get_bool(kf, "ui", "classic_context_menu", &fm_classic_context_menu);
     fm_open_confirm_limit = CLAMP(fm_open_confirm_limit, 0, 1000000);
     fm_key_file_get_bool(kf, "ui", "sel_size_staged", &fm_sel_size_staged);
     fm_key_file_get_bool(kf, "ui", "rubber_ramp", &fm_rubber_ramp);
@@ -853,6 +859,14 @@ void fm_app_config_load_from_key_file(FmAppConfig* cfg, GKeyFile* kf)
         {
             g_free(fm_menubar_font);
             fm_menubar_font = sf[0] ? sf : NULL;
+            if (!sf[0])
+                g_free(sf);
+        }
+        sf = g_key_file_get_string(kf, "ui", "ctxmenu_font", NULL);
+        if (sf)
+        {
+            g_free(fm_ctxmenu_font);
+            fm_ctxmenu_font = sf[0] ? sf : NULL;
             if (!sf[0])
                 g_free(sf);
         }
@@ -1377,7 +1391,7 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "catfish_ctrl_f=%d\n", fm_catfish_on_ctrl_f);
         g_string_append_printf(buf, "rubber_scroll_speed=%d\nrubber_scroll_rate=%d\nrubber_scroll_sync=%d\n", fm_rubber_scroll_speed, fm_rubber_scroll_rate, fm_rubber_scroll_sync);
         g_string_append_printf(buf, "sel_size_limit=%d\nsel_size_staged=%d\n", fm_sel_size_limit, fm_sel_size_staged);
-        g_string_append_printf(buf, "open_confirm_limit=%d\n", fm_open_confirm_limit);
+        g_string_append_printf(buf, "open_confirm_limit=%d\nclassic_context_menu=%d\n", fm_open_confirm_limit, fm_classic_context_menu);
         g_string_append_printf(buf, "rubber_ramp=%d\nrubber_ramp_factor=%d\nrubber_ramp_seconds=%d\n",
                                fm_rubber_ramp, fm_rubber_ramp_factor, fm_rubber_ramp_secs);
         g_string_append_printf(buf, "icon_size_s=%d\nicon_size_m=%d\nicon_size_xl=%d\nicon_size_xxl=%d\n",
@@ -1394,6 +1408,8 @@ void fm_app_config_save_profile(FmAppConfig* cfg, const char* name)
         g_string_append_printf(buf, "cut_label_color=#%06X\n", fm_cut_label_rgb & 0xffffff);
         if (fm_menubar_font && fm_menubar_font[0])
             g_string_append_printf(buf, "menubar_font=%s\n", fm_menubar_font);
+        if (fm_ctxmenu_font && fm_ctxmenu_font[0])
+            g_string_append_printf(buf, "ctxmenu_font=%s\n", fm_ctxmenu_font);
         g_string_append_printf(buf, "media_in_new_tab=%d\n", cfg->media_in_new_tab);
         g_string_append_printf(buf, "desktop_folder_new_win=%d\n", cfg->desktop_folder_new_win);
         g_string_append_printf(buf, "change_tab_on_drop=%d\n", cfg->change_tab_on_drop);
