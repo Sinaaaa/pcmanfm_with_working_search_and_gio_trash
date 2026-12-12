@@ -1844,6 +1844,15 @@ static void fill_marks_menu(GtkUIManager* ui, const char* path, FmMainWin* win)
 extern char* fm_ctxmenu_font; /* app-config.c */
 static GtkCssProvider* ctxmenu_provider = NULL;
 
+/* How compact the menu is, whatever the theme asks for, in pixels: the space above and below
+ * the text of an entry, at its sides, and between the text and the arrow of a submenu, and the
+ * size of that arrow (it is not drawn at all when it has no room). */
+#define CTX_PAD_TOP     1
+#define CTX_PAD_BOTTOM  2
+#define CTX_PAD_SIDE    4
+#define CTX_ARROW_GAP   4
+#define CTX_ARROW_SIZE  10 /* the arrow of a submenu is drawn in a box of this size */
+
 static void ctxmenu_style_reload(void)
 {
     char *font, *css;
@@ -1851,7 +1860,16 @@ static void ctxmenu_style_reload(void)
     if (!ctxmenu_provider)
         return;
     font = font_to_css(fm_ctxmenu_font, 0, TRUE); /* no font set: the theme's */
-    css = g_strdup_printf(".fm-ctx-menu, .fm-ctx-menu menuitem, .fm-ctx-menu menuitem label {%s}", font);
+    /* min-height 0 and no fixed sizes: the entries follow the size of the font, up and down */
+    css = g_strdup_printf(
+        ".fm-ctx-menu, .fm-ctx-menu menuitem, .fm-ctx-menu menuitem label {%s}"
+        ".fm-ctx-menu {padding-top: 2px; padding-bottom: 2px;}"
+        ".fm-ctx-menu menuitem {min-height: 0; margin: 0;"
+        " padding: %dpx %dpx %dpx %dpx;}"
+        ".fm-ctx-menu menuitem label, .fm-ctx-menu menuitem accelerator {min-height: 0; margin: 0; padding: 0;}"
+        ".fm-ctx-menu menuitem arrow {min-height: %dpx; min-width: %dpx; margin-left: %dpx; margin-right: 0;}"
+        ".fm-ctx-menu separator {margin-top: 2px; margin-bottom: 2px; min-height: 1px;}",
+        font, CTX_PAD_TOP, CTX_PAD_SIDE, CTX_PAD_BOTTOM, CTX_PAD_SIDE, CTX_ARROW_SIZE, CTX_ARROW_SIZE, CTX_ARROW_GAP);
     gtk_css_provider_load_from_data(ctxmenu_provider, css, -1, NULL);
     g_free(css);
     g_free(font);
@@ -1929,6 +1947,18 @@ static void ctx_graft_clear(GtkWidget* menu)
     }
 }
 
+/* put @w (it may belong to another container, or to none) into @shell at @pos, -1 = at the end */
+static void ctx_move_item(GtkWidget* w, GtkWidget* shell, int pos)
+{
+    GtkWidget* parent = gtk_widget_get_parent(w);
+
+    g_object_ref_sink(w);
+    if (parent)
+        gtk_container_remove(GTK_CONTAINER(parent), w);
+    gtk_menu_shell_insert(GTK_MENU_SHELL(shell), w, pos);
+    g_object_unref(w);
+}
+
 static void ctx_graft_build(FmMainWin* win, GtkWidget* menu, FmFolderView* fv)
 {
     CtxGraft* g = g_object_get_data(G_OBJECT(menu), CTX_GRAFT_KEY);
@@ -1970,16 +2000,72 @@ static void ctx_graft_build(FmMainWin* win, GtkWidget* menu, FmFolderView* fv)
     }
     g_list_free(kids);
     pick = g_list_reverse(pick);
-    for (l = pick; l; l = l->next)
+    /* Only "Open" and "Open With" are shown. The applications and "Open With Other Application..."
+       go into the submenu of the latter. With many applications libfm has made that submenu
+       already ("OpenWithMenu"), with few it lists them next to "Open": then we make it. */
     {
-        GtkWidget* w = g_object_ref(l->data);
+        GtkWidget *w_open = NULL, *w_menu = NULL, *w_other = NULL, *sub_item = NULL;
+        GList* apps = NULL;
+        GtkAction* oa = gtk_action_group_get_action(fm_file_menu_get_action_group(g->fmenu), "OpenWith");
 
-        gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(w)), w);
-        gtk_menu_shell_insert(GTK_MENU_SHELL(menu), w, pos++);
-        g->items = g_list_append(g->items, w);
-        g_object_unref(w);
+        for (l = pick; l; l = l->next)
+        {
+            GtkAction* a = GTK_IS_ACTIVATABLE(l->data)
+                           ? gtk_activatable_get_related_action(GTK_ACTIVATABLE(l->data)) : NULL;
+            const char* nm = a ? gtk_action_get_name(a) : NULL;
+
+            if (!g_strcmp0(nm, "Open"))
+                w_open = l->data;
+            else if (!g_strcmp0(nm, "OpenWithMenu"))
+                w_menu = l->data;
+            else if (!g_strcmp0(nm, "OpenWith"))
+                w_other = l->data;
+            else
+                apps = g_list_append(apps, l->data);
+        }
+        if (oa)
+            gtk_action_set_label(oa, _("Open With Other _Application..."));
+        if (w_menu)
+        {
+            GtkAction* ma = gtk_activatable_get_related_action(GTK_ACTIVATABLE(w_menu));
+
+            if (ma)
+                gtk_action_set_label(ma, _("Open _With"));
+            sub_item = w_menu;
+        }
+        else if (apps || w_other)
+        {
+            GtkWidget* sub = gtk_menu_new();
+            GList* al;
+
+            sub_item = gtk_menu_item_new_with_mnemonic(_("Open _With"));
+            for (al = apps; al; al = al->next)
+                ctx_move_item(GTK_WIDGET(al->data), sub, -1);
+            if (apps && w_other)
+            {
+                GtkWidget* sp = gtk_separator_menu_item_new();
+
+                gtk_widget_show(sp);
+                gtk_menu_shell_append(GTK_MENU_SHELL(sub), sp);
+            }
+            if (w_other)
+                ctx_move_item(w_other, sub, -1);
+            gtk_menu_item_set_submenu(GTK_MENU_ITEM(sub_item), sub);
+            gtk_widget_show_all(sub_item);
+        }
+        g_list_free(apps);
+        if (w_open)
+        {
+            ctx_move_item(w_open, menu, pos++);
+            g->items = g_list_append(g->items, w_open);
+        }
+        if (sub_item)
+        {
+            ctx_move_item(sub_item, menu, pos++);
+            g->items = g_list_append(g->items, sub_item);
+        }
     }
-    if (pick)
+    if (g->items)
     {
         sep = gtk_separator_menu_item_new();
         gtk_widget_show(sep);
@@ -2076,6 +2162,11 @@ static void ctx_hook_install(void)
                                ctx_press_hook, NULL, NULL);
 }
 
+/* the menu key, Shift+F10 and Ctrl+Menu in the file view, from the key handler of the view in
+ * tab-page.c: the same menu, at the pointer */
+void fm_main_win_ctx_menu_key(FmMainWin* win, FmFolderView* fv);
+static void ctx_menu_show(FmMainWin* win, FmFolderView* fv, FmFileInfo* fi);
+
 /* the top left corner of @w on the screen, and its size */
 static gboolean ctx_widget_rect(GtkWidget* w, GdkRectangle* r)
 {
@@ -2125,7 +2216,12 @@ static void ctx_menu_position(GtkMenu* menu, gint* x, gint* y, gboolean* push_in
     *push_in = FALSE;
 }
 
-/* @fi: the item that was clicked, NULL for the empty space. Not used yet by the menu, which
+void fm_main_win_ctx_menu_key(FmMainWin* win, FmFolderView* fv)
+{
+    ctx_menu_show(win, fv, NULL);
+}
+
+/* @fi: the item that was clicked, NULL for the empty space (or the keyboard). Not used yet by the menu, which
  * is the same for both; the selection is already what it should be. */
 static void ctx_menu_show(FmMainWin* win, FmFolderView* fv, FmFileInfo* fi)
 {
@@ -2151,10 +2247,23 @@ static void ctx_menu_show(FmMainWin* win, FmFolderView* fv, FmFileInfo* fi)
         pos->y = (int)ev->button.y_root;
         button = ev->button.button;
     }
-    else if (pos->have_area) /* not from a click: the middle of the view */
+    else if (pos->have_area) /* not from a click (the keyboard): where the pointer is, like libfm does */
     {
-        pos->x = pos->area.x + pos->area.width / 2;
-        pos->y = pos->area.y + pos->area.height / 2;
+        GdkSeat* seat = gdk_display_get_default_seat(gtk_widget_get_display(GTK_WIDGET(win)));
+        int px = 0, py = 0;
+
+        gdk_device_get_position(gdk_seat_get_pointer(seat), NULL, &px, &py);
+        if (px >= pos->area.x && px < pos->area.x + pos->area.width
+            && py >= pos->area.y && py < pos->area.y + pos->area.height)
+        {
+            pos->x = px;
+            pos->y = py;
+        }
+        else /* the pointer is somewhere else: the middle of the view */
+        {
+            pos->x = pos->area.x + pos->area.width / 2;
+            pos->y = pos->area.y + pos->area.height / 2;
+        }
     }
     else
         pos->x = pos->y = 0;

@@ -1054,6 +1054,12 @@ static void gate_row_activated(GtkWidget* view, GtkTreePath* path, GtkTreeViewCo
     gate_activated(path, page);
 }
 
+/* The menu key, Shift+F10 and Ctrl+Menu: libfm's handler of the view (on_key_press) would show
+ * its own file or folder menu. With "classic right click menu" off the menu of main-win.c is
+ * shown instead, and the key goes no further. */
+extern gboolean fm_classic_context_menu; /* app-config.c */
+void fm_main_win_ctx_menu_key(FmMainWin* win, FmFolderView* fv); /* main-win.c */
+
 /* Enter with several files selected. ExoIconView only activates the item that has the
  * keyboard cursor, and a selection made with a rubber band or Ctrl+A leaves the cursor
  * unset (until a click or arrow key sets it): then Enter did nothing at all. So the key is
@@ -1062,11 +1068,26 @@ static gboolean gate_key_press(GtkWidget* view, GdkEventKey* ev, FmTabPage* page
 {
     FmFolderView* fv = page->folder_view;
     GtkWidget* top;
+    guint mod;
 
-    if (!fv || (ev->keyval != GDK_KEY_Return && ev->keyval != GDK_KEY_KP_Enter
-                && ev->keyval != GDK_KEY_ISO_Enter))
+    if (!fv)
         return FALSE;
-    if (ev->state & gtk_accelerator_get_default_mod_mask())
+    mod = ev->state & gtk_accelerator_get_default_mod_mask();
+    if (!fm_classic_context_menu
+        && ((ev->keyval == GDK_KEY_Menu && (mod == 0 || mod == GDK_CONTROL_MASK))
+            || (ev->keyval == GDK_KEY_F10 && mod == GDK_SHIFT_MASK)))
+    {
+        top = gtk_widget_get_toplevel(GTK_WIDGET(fv));
+        if (G_TYPE_CHECK_INSTANCE_TYPE(top, fm_main_win_get_type()))
+        {
+            fm_main_win_ctx_menu_key(FM_MAIN_WIN(top), fv);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    if (ev->keyval != GDK_KEY_Return && ev->keyval != GDK_KEY_KP_Enter && ev->keyval != GDK_KEY_ISO_Enter)
+        return FALSE;
+    if (mod)
         return FALSE;
     top = gtk_widget_get_toplevel(GTK_WIDGET(fv));
     if (fm_folder_view_get_n_selected_files(fv) < 2 || !G_TYPE_CHECK_INSTANCE_TYPE(top, fm_main_win_get_type()))

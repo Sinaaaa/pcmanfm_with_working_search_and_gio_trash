@@ -32,9 +32,10 @@
  * Edit menu above, plus the folder marks of the View menu, and is meant to be changed freely
  * from here on: it is NOT linked to those menus, only the actions are shared (an action is one
  * command with one state, so sensitivity, labels and check marks are in step everywhere).
- * The color strips of "FolderMarks" are appended to it in fm_main_win_init(). For files, the
- * "Open" and "Open With" entries of libfm's own menu are put in front of it each time it is
- * shown, see ctx_graft_build() in main-win.c. */
+ * The color strips of "FolderMarks" are appended to it in fm_main_win_init(). For files, "Open"
+ * and an "Open With" submenu of libfm's own menu are put in front of it each time it is shown,
+ * see ctx_graft_build() in main-win.c. Left out of the Edit menu's list: Create Link, Move to,
+ * Copy to, Select All, Invert Selection, Preferences. */
 static const char ctx_menu_xml[] =
 "<popup name='FileViewPopup'>"
   "<menuitem action='Undo'/>"
@@ -50,20 +51,12 @@ static const char ctx_menu_xml[] =
   "<menuitem action='FileProp'/>"
   "<separator/>"
   "<menuitem action='Rename'/>"
-  "<menuitem action='Link'/>"
-  "<menuitem action='MoveTo'/>"
-  "<menuitem action='CopyTo'/>"
   "<separator/>"
   "<menu action='FolderMarks'>"
     "<menuitem action='MarkClear'/>"
     "<separator/>"
     /* the color strips are appended to this menu in fm_main_win_init() */
   "</menu>"
-  "<separator/>"
-  "<menuitem action='SelAll'/>"
-  "<menuitem action='InvSel'/>"
-  "<separator/>"
-  "<menuitem action='Pref'/>"
 "</popup>";
 
 static const char main_menu_xml[] =
